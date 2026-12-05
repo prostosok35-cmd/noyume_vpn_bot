@@ -1,0 +1,69 @@
+"""Настройки сервиса. Всё читается из переменных окружения (см. .env.example)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+def _int_list(value: str) -> list[int]:
+    return [int(part) for part in value.replace(" ", "").split(",") if part]
+
+
+def _urls(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+DEFAULT_SOURCES = [
+    # igareck/vpn-configs-for-russia — автотест раз в 2-4 часа, 10 форматов
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+    # крупные агрегаторы
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix",
+    "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+]
+
+
+@dataclass
+class Settings:
+    bot_token: str = field(default_factory=lambda: os.getenv("BOT_TOKEN", ""))
+    admin_ids: list[int] = field(default_factory=lambda: _int_list(os.getenv("ADMIN_IDS", "")))
+
+    # Публичный адрес, по которому клиент скачивает подписку (https://vpn.example.com)
+    public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "").rstrip("/"))
+
+    host: str = field(default_factory=lambda: os.getenv("HTTP_HOST", "0.0.0.0"))
+    port: int = field(default_factory=lambda: int(os.getenv("HTTP_PORT", "8080")))
+
+    db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "data/noyume.db"))
+    singbox_bin: str = field(default_factory=lambda: os.getenv("SINGBOX_BIN", "sing-box"))
+
+    profile_title: str = field(default_factory=lambda: os.getenv("PROFILE_TITLE", "Noyume VPN"))
+
+    update_interval_min: int = field(default_factory=lambda: int(os.getenv("UPDATE_INTERVAL_MIN", "60")))
+    check_concurrency: int = field(default_factory=lambda: int(os.getenv("CHECK_CONCURRENCY", "10")))
+    max_check_per_cycle: int = field(default_factory=lambda: int(os.getenv("MAX_CHECK_PER_CYCLE", "250")))
+    check_timeout_sec: float = field(default_factory=lambda: float(os.getenv("CHECK_TIMEOUT_SEC", "7")))
+
+    # Сколько серверов отдавать в подписке и насколько свежими они должны быть
+    sub_max_servers: int = field(default_factory=lambda: int(os.getenv("SUB_MAX_SERVERS", "30")))
+    sub_max_age_hours: int = field(default_factory=lambda: int(os.getenv("SUB_MAX_AGE_HOURS", "6")))
+
+    sources: list[str] = field(
+        default_factory=lambda: _urls(os.getenv("SOURCES", "")) or list(DEFAULT_SOURCES)
+    )
+
+    @property
+    def subscription_base(self) -> str:
+        if self.public_base_url:
+            return self.public_base_url
+        return f"http://127.0.0.1:{self.port}"
+
+    def validate(self) -> None:
+        if not self.bot_token:
+            raise SystemExit("BOT_TOKEN не задан. Получите токен у @BotFather и положите его в .env")
+
+
+settings = Settings()

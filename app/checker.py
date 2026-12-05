@@ -1,0 +1,137 @@
+"""Проверка конфигов «по-настоящему»: sing-box поднимает локальный прокси,
+мы идём через него HTTP-запросом и меряем время ответа.
+
+TCP-пинг тут не используется: он показывает живой порт, а не рабочий прокси.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import socket
+import tempfile
+import time
+from typing import Any
+
+import aiohttp
+
+log = logging.getLogger(__name__)
+
+CHECK_URLS = (
+    "http://cp.cloudflare.com/generate_204",
+    "http://connectivitycheck.gstatic.com/generate_204",
+)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def build_config(outbound: dict[str, Any], port: int) -> dict[str, Any]:
+    return {
+        "log": {"level": "error", "timestamp": True},
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+            }
+        ],
+        "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+        "route": {"final": "proxy"},
+    }
+
+
+class Checker:
+    def __init__(self, binary: str, concurrency: int = 10, timeout: float = 7.0) -> None:
+        self.binary = binary
+        self.timeout = timeout
+        self._sem = asyncio.Semaphore(concurrency)
+        self._session: aiohttp.ClientSession | None = None
+        self.available = shutil.which(binary) is not None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.timeout),
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    async def check(self, outbound: dict[str, Any]) -> tuple[bool, int | None, str | None]:
+        """Возвращает (работает, задержка в мс, текст ошибки)."""
+        if not self.available:
+            return False, None, "sing-box не найден"
+
+        async with self._sem:
+            port = _free_port()
+            tmpdir = tempfile.mkdtemp(prefix="sb-")
+            config_path = os.path.join(tmpdir, "config.json")
+            with open(config_path, "w", encoding="utf-8") as handle:
+                json.dump(build_config(outbound, port), handle)
+
+            proc = await asyncio.create_subprocess_exec(
+                self.binary,
+                "run",
+                "-c",
+                config_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            started = time.monotonic()
+            try:
+                if not await self._wait_port(port, proc, timeout=2.0):
+                    return False, None, "прокси не поднялся"
+
+                session = await self._get_session()
+                proxy = f"http://127.0.0.1:{port}"
+                last_error = "нет ответа"
+                for url in CHECK_URLS:
+                    try:
+                        attempt = time.monotonic()
+                        async with session.get(url, proxy=proxy, allow_redirects=False) as response:
+                            await response.read()
+                            if response.status in (200, 204, 301, 302):
+                                latency = int((time.monotonic() - attempt) * 1000)
+                                return True, latency, None
+                            last_error = f"HTTP {response.status}"
+                    except asyncio.TimeoutError:
+                        last_error = "таймаут"
+                    except aiohttp.ClientError as exc:
+                        last_error = type(exc).__name__
+                return False, None, last_error
+            finally:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                _ = started
+
+    @staticmethod
+    async def _wait_port(port: int, proc: asyncio.subprocess.Process, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.returncode is not None:
+                return False
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.close()
+                await writer.wait_closed()
+                _ = reader
+                return True
+            except OSError:
+                await asyncio.sleep(0.05)
+        return False
