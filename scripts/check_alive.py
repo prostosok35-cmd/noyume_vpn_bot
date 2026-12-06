@@ -22,8 +22,10 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import socket
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -33,7 +35,7 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.checker import Checker  # noqa: E402
+from app.checker import Checker, build_config  # noqa: E402
 from app.parser import iter_config_uris, parse_uri  # noqa: E402
 
 # Те же источники, что в cloudflare/worker.js: список подписки потом собирает воркер.
@@ -146,7 +148,7 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
     for attempt in range(3):
         try:
             async with aiohttp.ClientSession(
-                timeout=timeout, connector=site_connector()
+                timeout=timeout, connector=site_connector(), proxy=SITE_PROXY
             ) as session:
                 async with session.get(url, headers={"x-alive-token": token}) as response:
                     if response.status != 200:
@@ -311,6 +313,143 @@ def site_connector() -> aiohttp.TCPConnector:
     результат. Принудительный IPv4 убирает этот сценарий целиком.
     """
     return aiohttp.TCPConnector(family=socket.AF_INET)
+
+
+# Локальный прокси через проверенный конфиг. Заполняется, когда прямой путь
+# до сайта закрыт: для мобильной сети это обычное дело — адреса Cloudflare
+# (104.21.x, 172.67.x) не открываются по TCP вовсе.
+SITE_PROXY: str | None = None
+_TUNNEL: tuple[asyncio.subprocess.Process, str] | None = None
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def _stop_singbox(proc: asyncio.subprocess.Process, tmpdir: str) -> None:
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await proc.wait()
+        except ProcessLookupError:
+            pass
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def _start_singbox(
+    binary: str, outbound: dict[str, Any]
+) -> tuple[asyncio.subprocess.Process, int, str] | None:
+    """Поднять sing-box с локальным mixed-входом на одном конфиге."""
+    port = _free_port()
+    tmpdir = tempfile.mkdtemp(prefix="tunnel-")
+    config_path = os.path.join(tmpdir, "config.json")
+    with open(config_path, "w", encoding="utf-8") as handle:
+        json.dump(build_config(outbound, port), handle)
+    log_path = os.path.join(tmpdir, "singbox.log")
+    with open(log_path, "wb") as log_file:
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "run",
+            "-c",
+            config_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=log_file,
+        )
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if proc.returncode is not None:
+            break
+        try:
+            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.close()
+            await writer.wait_closed()
+            return proc, port, tmpdir
+        except OSError:
+            await asyncio.sleep(0.1)
+    await _stop_singbox(proc, tmpdir)
+    return None
+
+
+async def close_tunnel() -> None:
+    global SITE_PROXY, _TUNNEL
+    SITE_PROXY = None
+    if _TUNNEL:
+        proc, tmpdir = _TUNNEL
+        _TUNNEL = None
+        await _stop_singbox(proc, tmpdir)
+
+
+async def site_reachable(url: str, token: str) -> bool:
+    """Доходит ли до /alive. Через прокси, если он уже поднят."""
+    if not url or not token:
+        return False
+    try:
+        timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=15)
+        async with aiohttp.ClientSession(
+            timeout=timeout, connector=site_connector(), proxy=SITE_PROXY
+        ) as session:
+            async with session.get(url, headers={"x-alive-token": token}) as response:
+                await response.read()
+                return response.status == 200
+    except Exception:  # noqa: BLE001 — это проверка доступности
+        return False
+
+
+async def open_site_tunnel(args: argparse.Namespace, url: str, token: str) -> bool:
+    """Сайт через конфиг из кеша: проверка не меняется, меняется только транспорт.
+
+    Адреса Cloudflare с мобильной сети режутся по IP (TCP 443 не открывается),
+    а конфиги из белых списков с этой же сети работают. Сама проверка конфигов
+    по-прежнему идёт напрямую через оператора, поэтому VPN здесь ни при чём:
+    это только доставка пула и результата до сайта.
+    """
+    global SITE_PROXY, _TUNNEL
+    if SITE_PROXY and _TUNNEL:
+        return True
+    binary = shutil.which(args.singbox) or ""
+    if not binary:
+        print("туннель: sing-box не найден")
+        return False
+    # Порядок источников важен: сначала то, что проверено с этой же SIM (пул
+    # прошлого прогона и отложенный список), потом кеш кандидатов — он не
+    # проверен и в нём много мёртвых.
+    pending = load_pending() or {}
+    known = list(pending.get("white") or []) + list(pending.get("regular") or [])
+    uris = read_pool_cache() + [uri for uri in known if isinstance(uri, str)]
+    uris += read_cache("white") + read_cache("regular")
+    items = select_candidates(uris, set(), int(time.time() // 3600))
+    if not items:
+        print("туннель: в кеше нет кандидатов, строить не из чего")
+        return False
+    reachable = await prefilter(items[: args.tunnel_pool], 50, 4.0, "туннель")
+    if not reachable:
+        print("туннель: ни один адрес из кеша не отвечает")
+        return False
+    for item in reachable[: args.tunnel_tries]:
+        started = await _start_singbox(binary, item["outbound"])
+        if not started:
+            continue
+        proc, port, tmpdir = started
+        SITE_PROXY = f"http://127.0.0.1:{port}"
+        if await site_reachable(url, token):
+            _TUNNEL = (proc, tmpdir)
+            print(f"туннель через {item['host']}:{item['port']} — сайт снова доступен")
+            return True
+        SITE_PROXY = None
+        await _stop_singbox(proc, tmpdir)
+    print("туннель не поднялся ни на одном конфиге")
+    return False
 
 
 
@@ -527,7 +666,7 @@ async def post_json(
     for attempt in range(3):
         try:
             async with aiohttp.ClientSession(
-                timeout=timeout, connector=site_connector()
+                timeout=timeout, connector=site_connector(), proxy=SITE_PROXY
             ) as session:
                 async with session.post(
                     url, json=payload, headers={"x-alive-token": token}
@@ -569,12 +708,46 @@ def pending_file() -> Path:
     return cache_dir() / "pending-phone.json"
 
 
+def pool_cache_file() -> Path:
+    return cache_dir() / "pool-phone.txt"
+
+
+def write_pool_cache(payload: dict[str, Any]) -> None:
+    """Запомнить последний проверенный с телефона список.
+
+    Из него потом собирается туннель до сайта, когда Cloudflare с мобильной
+    сети режется по IP: эти конфиги уже доказали, что работают с этой SIM.
+    """
+    uris = [
+        uri
+        for uri in list(payload.get("white") or []) + list(payload.get("regular") or [])
+        if isinstance(uri, str)
+    ]
+    if not uris:
+        return
+    try:
+        path = pool_cache_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(uris) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_pool_cache() -> list[str]:
+    try:
+        text = pool_cache_file().read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 def save_pending(payload: dict[str, Any]) -> None:
     """Отложить проверенный список, если сайт сейчас недоступен.
 
     Сеть оператора отваливается на минуты, а проверка длится шесть: без этого
     файла найденные конфиги умирали вместе с запуском.
     """
+    write_pool_cache(payload)
     path = pending_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -637,11 +810,18 @@ async def diag_site(url: str, token: str) -> int:
     v6 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET6})
     print(f"DNS {host}: IPv4 {v4 or '—'}, IPv6 {v6 or '—'}")
     sem = asyncio.Semaphore(1)
+    any_open = False
     for label, addrs in (("IPv4", v4), ("IPv6", v6)):
         if not addrs:
             continue
         ok = await tcp_alive(addrs[0], 443, 8.0, sem)
+        any_open = any_open or ok
         print(f"TCP 443 по {label} ({addrs[0]}): {'открыт' if ok else 'НЕ открывается'}")
+    if not any_open:
+        print(
+            "прямого пути до сайта нет — обычный прогон сам поднимет туннель "
+            "через конфиг из кеша, писать здесь ничего не нужно"
+        )
     if not token:
         print("ALIVE_TOKEN не задан — /alive не проверяю")
         return 0
@@ -662,6 +842,14 @@ async def diag_site(url: str, token: str) -> int:
 
 
 async def run(args: argparse.Namespace) -> int:
+    """Обёртка: туннель до сайта (если он поднялся) гасится при любом выходе."""
+    try:
+        return await _run_inner(args)
+    finally:
+        await close_tunnel()
+
+
+async def _run_inner(args: argparse.Namespace) -> int:
     url = args.url or os.getenv("ALIVE_URL", "")
     token = args.token or os.getenv("ALIVE_TOKEN", "")
 
@@ -680,6 +868,11 @@ async def run(args: argparse.Namespace) -> int:
         if not load_pending():
             print("нечего отправлять: отложенного списка нет")
             return 0
+        if not args.no_tunnel and not await site_reachable(url, token):
+            print("сайт напрямую не открывается — пробую через проверенный конфиг")
+            if not await open_site_tunnel(args, url, token):
+                print("и через туннель не вышло — повторите позже или с VPN")
+                return 1
         return 0 if await flush_pending(url, token) else 1
 
     # Только очистка, без проверки: так убирают пул, собранный через VPN.
@@ -692,8 +885,20 @@ async def run(args: argparse.Namespace) -> int:
             return 0
         return 0 if await clear_phone(url, token) else 1
 
+    # Шаг 0: путь до сайта. С мобильной сети адреса Cloudflare иногда режутся по
+    # IP (TCP 443 не открывается вовсе): тогда нет ни пула, ни кандидатов, ни
+    # отправки. В этом случае поднимаем локальный прокси через конфиг из кеша.
+    site_up = False
+    if url and token:
+        site_up = await site_reachable(url, token)
+        if not site_up and not args.no_tunnel:
+            print("сайт напрямую не открывается — пробую через проверенный конфиг")
+            site_up = await open_site_tunnel(args, url, token)
+        if not site_up:
+            print("сайт недоступен — работаю с кешем, отправка отложится")
+
     # Отложенный список — первым делом: он уже проверен, терять его незачем.
-    if url and token and not args.dry_run:
+    if site_up and not args.dry_run:
         await flush_pending(url, token)
 
     checker = Checker(args.singbox, concurrency=args.concurrency, timeout=args.timeout)
@@ -737,6 +942,7 @@ async def run(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout,
             connector=site_connector(),
+            proxy=SITE_PROXY,
             headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, source = await candidate_uris(
@@ -777,6 +983,7 @@ async def run(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout,
             connector=site_connector(),
+            proxy=SITE_PROXY,
             headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, _ = await candidate_uris(
@@ -849,6 +1056,14 @@ async def run(args: argparse.Namespace) -> int:
         save_pending(payload)
         return 1
 
+    if not site_up:
+        print("сайт недоступен — отправлять некуда, сохраняю список")
+        save_pending(payload)
+        return 1
+
+    # Список проверен с этой SIM — годится и для туннеля до сайта в следующий раз.
+    write_pool_cache(payload)
+
     if await publish(url, token, payload):
         drop_pending()
         return 0
@@ -887,6 +1102,10 @@ def main() -> int:
     parser.add_argument("--publish-pending", action="store_true")
     # --check-site: быстрая диагностика — доходит ли телефон до сайта
     parser.add_argument("--check-site", action="store_true")
+    # --no-tunnel: не поднимать прокси через конфиг, когда сайт режется по IP
+    parser.add_argument("--no-tunnel", action="store_true")
+    parser.add_argument("--tunnel-tries", type=int, default=10)
+    parser.add_argument("--tunnel-pool", type=int, default=60)
     parser.add_argument("--dry-run", action="store_true")
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.
