@@ -99,6 +99,7 @@ SOURCES=https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WH
 | `CHECK_CONCURRENCY` | сколько проверок одновременно | 10 |
 | `SUB_MAX_SERVERS` | сколько серверов в подписке | 30 |
 | `SUB_MAX_AGE_HOURS` | максимальный возраст проверки | 6 |
+| `SUPPORT_URL` | кнопка поддержки в карточке Happ/Incy (`t.me/...` — иконка Telegram) | `https://t.me/noyume_vpn_bot` |
 
 ## Проверка без Telegram
 
@@ -141,6 +142,12 @@ python scripts/selftest.py --limit 5 --live 3  # плюс реальное по�
 почти не режут), UDP-протоколы (`hysteria2`, `tuic`) идут в конце.
 Имя каждого сервера заканчивается коротким хешем конфига — по нему Happ
 понимает, что сервер изменился, и обновляет его.
+
+В карточке подписки справа показывается кнопка поддержки (иконка Telegram) —
+её задаёт строка `#support-url: https://t.me/noyume_vpn_bot` в теле подписки
+и заголовок `Support-Url` в ответе. По той же схеме в Happ и Incy работает
+ссылка на сайт (`#profile-web-page-url`). Адрес меняется в `SUPPORT_URL`
+у Python-сервиса и в константе `SUPPORT_URL` у воркера.
 
 Деплой на управляемом хостинге: `cloudflare/sites.json`.
 

@@ -19,6 +19,9 @@ const ALIVE_TOKEN = "q7w2e9r4t1y6u3i8o5p0a2s4";
 // Если Actions молчит дольше этого срока — собираем список из источников, как раньше.
 const ALIVE_TTL_HOURS = 5;
 const PROFILE_TITLE = "Noyume VPN";
+// Кнопка поддержки в карточке подписки (Happ/Incy): ссылка на Telegram
+// показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
+const SUPPORT_URL = "https://t.me/noyume_vpn_bot";
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 150;
@@ -681,6 +684,7 @@ function buildSubscription(items) {
   const lines = [
     "#profile-title: " + PROFILE_TITLE,
     "#profile-update-interval: " + Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60)),
+    "#support-url: " + SUPPORT_URL,
     // Happ: замерять задержку при открытии подписки.
     // Сортировку по пингу не включаем — она перемешала бы группы с заголовками.
     "#subscription-ping-onopen-enabled: 1",
@@ -828,6 +832,7 @@ export default {
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
           "Profile-Update-Interval": String(Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60))),
+          "Support-Url": SUPPORT_URL,
           "Subscription-Ping-Onopen-Enabled": "1",
           "Cache-Control": "no-store",
           ...CORS,

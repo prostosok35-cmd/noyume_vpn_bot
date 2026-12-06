@@ -49,6 +49,11 @@ class Settings:
 
     profile_title: str = field(default_factory=lambda: os.getenv("PROFILE_TITLE", "Noyume VPN"))
 
+    # Кнопка поддержки в карточке подписки Happ/Incy (ссылка на Telegram или сайт).
+    support_url: str = field(
+        default_factory=lambda: os.getenv("SUPPORT_URL", "https://t.me/noyume_vpn_bot").strip()
+    )
+
     # Открывать мини-приложение без Telegram (только для локального превью)
     webapp_demo: bool = field(default_factory=lambda: os.getenv("WEBAPP_DEMO", "0") in ("1", "true", "yes"))
 

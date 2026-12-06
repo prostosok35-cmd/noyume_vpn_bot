@@ -31,6 +31,9 @@ def build_subscription(body_lines: list[str], settings: Settings) -> str:
         f"#profile-title: {settings.profile_title}",
         f"#profile-update-interval: {max(1, settings.update_interval_min // 60)}",
     ]
+    if settings.support_url:
+        # Happ/Incy рисуют по этой строке кнопку поддержки (иконка Telegram для t.me).
+        header.append(f"#support-url: {settings.support_url}")
     return "\n".join([*header, *body_lines]) + "\n"
 
 
@@ -125,6 +128,7 @@ def create_app(db: DB, settings: Settings) -> web.Application:
             charset="utf-8",
             headers={
                 "Profile-Update-Interval": str(max(1, settings.update_interval_min // 60)),
+                **({"Support-Url": settings.support_url} if settings.support_url else {}),
                 "Cache-Control": "no-store",
                 "Access-Control-Allow-Origin": "*",
             },
