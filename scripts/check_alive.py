@@ -138,7 +138,7 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
         return [], []
     # С мобильного сети ответ с пулом идёт заметно дольше, чем публикация:
     # 20 секунд на попытку регулярно кончались таймаутом, и прогон шёл «с нуля».
-    timeout = aiohttp.ClientTimeout(total=45, connect=15)
+    timeout = aiohttp.ClientTimeout(total=60, connect=20)
     data: dict[str, Any] | None = None
     for attempt in range(3):
         try:
@@ -344,27 +344,31 @@ async def candidate_uris(
     sources: tuple[str, ...],
     url: str,
     token: str,
-) -> list[str]:
+) -> tuple[list[str], str]:
     """Список кандидатов: сайт → источники → кеш прошлого удачного прогона.
 
     Порядок не случаен. На мобильном операторе РФ GitHub не открывается вообще,
     поэтому источники там и не пытаются скачаться, а сайт открыт. Кеш нужен на
     случай, когда недоступно и то и другое: лучше проверить прошлый список, чем
     закончить прогон с нулём кандидатов.
+
+    Второе значение — откуда список: в логе раньше стоял адрес сайта даже когда
+    кандидаты брались из кеша, и по логу нельзя было понять, что происходит.
     """
     uris = await fetch_site_candidates(session, url, token, name)
     if uris:
         write_cache(name, uris)
-        return uris
+        return uris, "сайт"
     bodies = await asyncio.gather(*(fetch_uris(session, source) for source in sources))
     gathered = [uri for body in bodies for uri in body]
     if gathered:
         write_cache(name, gathered)
-        return gathered
+        return gathered, "источники GitHub"
     cached = read_cache(name)
     if cached:
         print(f"источники недоступны — беру кеш прошлого прогона · {name}: {len(cached)}")
-    return cached
+        return cached, "кеш прошлого прогона"
+    return [], "недоступны"
 
 
 def select_candidates(
@@ -484,25 +488,49 @@ def reorder_by_ru(
     return sorted(alive, key=key)
 
 
+async def post_json(
+    url: str, token: str, payload: dict[str, Any], label: str
+) -> bool:
+    """POST на воркер с повторами: с мобильной сети один таймаут — обычное дело.
+
+    Раньше отправка шла одной попыткой с общим лимитом 30 с. На телефоне она
+    упиралась в таймаут, и уже найденные живые конфиги терялись: проверка прошла,
+    а пул остался прежним. Теперь три попытки и запас по времени.
+    """
+    # Ответ маленький, а вот соединение с мобильной сети устанавливается долго
+    # и рвётся: 90 с на попытку, из них 20 с на коннект и 40 с на чтение.
+    timeout = aiohttp.ClientTimeout(total=90, connect=20, sock_read=40)
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    url, json=payload, headers={"x-alive-token": token}
+                ) as response:
+                    body = await response.text()
+                    print(f"{label}: HTTP {response.status} {body[:200]}")
+                    if response.status == 200:
+                        return True
+                    # 4xx не лечится повтором: это неверный токен или адрес.
+                    if response.status < 500:
+                        return False
+        except Exception as exc:  # noqa: BLE001 — сеть оператора, повторяем
+            if attempt < 2:
+                print(f"{label}: {type(exc).__name__}, повтор {attempt + 2}/3")
+                await asyncio.sleep(3 + attempt * 5)
+                continue
+            print(f"{label}: не удалось отправить ({type(exc).__name__})")
+    return False
+
+
 async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=payload, headers={"x-alive-token": token}) as response:
-            body = await response.text()
-            print(f"публикация: HTTP {response.status} {body[:200]}")
-            return response.status == 200
+    return await post_json(url, token, payload, "публикация")
 
 
 async def clear_phone(url: str, token: str) -> bool:
     """Стереть пул с телефона: его могли собрать при включённом VPN."""
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(
-            url, json={"origin": "phone", "clear": True}, headers={"x-alive-token": token}
-        ) as response:
-            body = await response.text()
-            print(f"очистка пула с телефона: HTTP {response.status} {body[:200]}")
-            return response.status == 200
+    return await post_json(
+        url, token, {"origin": "phone", "clear": True}, "очистка пула с телефона"
+    )
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -554,16 +582,15 @@ async def run(args: argparse.Namespace) -> int:
     # Сайт — основной путь за кандидатами: с мобильной сети РФ GitHub (и
     # raw.githubusercontent.com) не открывается вовсе, а домен сайта открыт.
     c_url = args.candidates or candidates_url(url)
-    candidates_source = c_url or "источники"
     if need_white:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            uris = await candidate_uris(
+            uris, source = await candidate_uris(
                 session, "white", WHITELIST_SOURCES, c_url, token
             )
         candidates = select_candidates(uris, pool_hosts, offset_hours)
-        print(f"белых кандидатов ({candidates_source}): {len(candidates)}")
+        print(f"белых кандидатов ({source}): {len(candidates)}")
         reachable = await prefilter(
             candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
         )
@@ -597,7 +624,7 @@ async def run(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            uris = await candidate_uris(
+            uris, _ = await candidate_uris(
                 session, "regular", REGULAR_SOURCES, c_url, token
             )
         regular_candidates = select_candidates(uris, pool_hosts, offset_hours)

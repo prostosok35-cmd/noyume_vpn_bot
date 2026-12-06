@@ -108,8 +108,8 @@ run_once() {
     --origin phone \
     --concurrency 6 \
     --timeout 8 \
-    --prefilter-concurrency 50 \
-    --prefilter-timeout 4 \
+    --prefilter-concurrency 100 \
+    --prefilter-timeout 6 \
     --max-checks-white 300 \
     --max-checks-regular 60 \
     --limit-white 80 \
