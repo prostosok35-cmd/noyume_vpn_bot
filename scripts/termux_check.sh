@@ -17,7 +17,9 @@
 # Токен скрипт берёт из .github/workflows/check-alive.yml сам; export ALIVE_TOKEN=...
 # нужен только чтобы подставить другой токен.
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
-#   bash scripts/termux_check.sh --update # обновить код с GitHub (нужен VPN)
+#   bash scripts/termux_check.sh --publish # дослать отложенный список (сеть пропадала)
+#   bash scripts/termux_check.sh --check   # 15 секунд: доходит ли телефон до сайта
+#   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN)
 #
 # Телефон и GitHub Actions работают параллельно: пул с телефона пишется
 # в отдельную таблицу и в подписке идёт первым, результаты Actions — запасом.
@@ -63,6 +65,19 @@ if [ "${1:-}" = "--clear-phone" ]; then
     --token "$ALIVE_TOKEN" \
     --origin phone \
     --clear-phone
+  exit $?
+fi
+
+# Дослать список, который проверка уже собрала, но не смогла отправить из-за
+# обрыва сети. Sing-box для этого не нужен — запуск мгновенный.
+if [ "${1:-}" = "--publish" ] || [ "${1:-}" = "--check" ]; then
+  mode=--publish-pending
+  [ "${1:-}" = "--check" ] && mode=--check-site
+  python "$REPO_DIR/scripts/check_alive.py" \
+    --url "$ALIVE_URL" \
+    --token "$ALIVE_TOKEN" \
+    --origin phone \
+    "$mode"
   exit $?
 fi
 

@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -128,25 +131,27 @@ async def prefilter(
     return alive
 
 
-async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
+async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
     """Текущий пул подписки с воркера: (белые, обычные).
 
     Три попытки не зря: с мобильного сети один таймаут — обычное дело, а из-за
     него прогон раньше шёл «с нуля» и не перепроверял текущую подписку.
     """
     if not url or not token:
-        return [], []
+        return [], [], False
     # С мобильного сети ответ с пулом идёт заметно дольше, чем публикация:
     # 20 секунд на попытку регулярно кончались таймаутом, и прогон шёл «с нуля».
     timeout = aiohttp.ClientTimeout(total=60, connect=20)
     data: dict[str, Any] | None = None
     for attempt in range(3):
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with aiohttp.ClientSession(
+                timeout=timeout, connector=site_connector()
+            ) as session:
                 async with session.get(url, headers={"x-alive-token": token}) as response:
                     if response.status != 200:
                         print(f"пул: HTTP {response.status}, собираем с нуля")
-                        return [], []
+                        return [], [], False
                     data = await response.json()
             break
         except Exception as exc:  # noqa: BLE001
@@ -154,9 +159,9 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
                 await asyncio.sleep(2 + attempt * 3)
                 continue
             print(f"пул недоступен ({type(exc).__name__}), собираем с нуля")
-            return [], []
+            return [], [], False
     if data is None:
-        return [], []
+        return [], [], False
     # Без верного токена воркер отвечает 200 и сводкой {"servers": N} — без
     # списков. Раньше это выглядело как «пул пуст», и прогон зря собирал всё
     # с нуля, не перепроверив текущую подписку.
@@ -165,11 +170,14 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
             "пул: воркер не принял токен (в ответе нет списков) — "
             "ALIVE_TOKEN должен совпадать с Sites → Secrets → ALIVE_TOKEN"
         )
-        return [], []
+        return [], [], False
     white = [uri for uri in data.get("white", []) if isinstance(uri, str)]
     regular = [uri for uri in data.get("regular", []) if isinstance(uri, str)]
     print(f"пул с воркера: белых {len(white)}, обычных {len(regular)}")
-    return white, regular
+    # Третий элемент — прочитался ли пул вообще. Если нет, воркер при публикации
+    # заменит пул целиком, и слабый добор может выкинуть из подписки рабочие
+    # серверы, которые просто не удалось перепроверить.
+    return white, regular, True
 
 
 # Признаки в логе sing-box, по которым понятна настоящая причина отказа.
@@ -294,9 +302,25 @@ def candidates_url(alive_url: str) -> str:
     return alive_url.rsplit("/", 1)[0] + "/candidates"
 
 
-def cache_file(name: str) -> Path:
+def site_connector() -> aiohttp.TCPConnector:
+    """К сайту — только по IPv4.
+
+    У мобильных операторов РФ IPv6 часто «есть», но на деле не работает: имя
+    резолвится в AAAA, соединение висит и кончается таймаутом. Из-за этого
+    прогон не мог ни взять пул, ни забрать кандидатов, ни опубликовать
+    результат. Принудительный IPv4 убирает этот сценарий целиком.
+    """
+    return aiohttp.TCPConnector(family=socket.AF_INET)
+
+
+
+def cache_dir() -> Path:
     base = Path(os.getenv("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    return base / "noyume" / f"candidates-{name}.txt"
+    return base / "noyume"
+
+
+def cache_file(name: str) -> Path:
+    return cache_dir() / f"candidates-{name}.txt"
 
 
 def read_cache(name: str) -> list[str]:
@@ -502,7 +526,9 @@ async def post_json(
     timeout = aiohttp.ClientTimeout(total=90, connect=20, sock_read=40)
     for attempt in range(3):
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with aiohttp.ClientSession(
+                timeout=timeout, connector=site_connector()
+            ) as session:
                 async with session.post(
                     url, json=payload, headers={"x-alive-token": token}
                 ) as response:
@@ -533,9 +559,128 @@ async def clear_phone(url: str, token: str) -> bool:
     )
 
 
+# Сколько живых нужно, чтобы перетереть пул, который не удалось прочитать.
+# Воркер при публикации заменяет пул с телефона целиком, поэтому отправка
+# «1 живой» после неудачного GET стёрла бы из подписки десятки рабочих серверов.
+POOL_UNKNOWN_FLOOR = 5
+
+
+def pending_file() -> Path:
+    return cache_dir() / "pending-phone.json"
+
+
+def save_pending(payload: dict[str, Any]) -> None:
+    """Отложить проверенный список, если сайт сейчас недоступен.
+
+    Сеть оператора отваливается на минуты, а проверка длится шесть: без этого
+    файла найденные конфиги умирали вместе с запуском.
+    """
+    path = pending_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        path.chmod(0o600)
+        print(f"список сохранён на телефоне: {path}")
+        print("дошлётся в следующем прогоне или сразу: bash scripts/termux_check.sh --publish")
+    except OSError as exc:  # noqa: BLE001 — кеш не критичен для работы
+        print(f"не удалось сохранить список на телефоне ({type(exc).__name__})")
+
+
+def load_pending() -> dict[str, Any] | None:
+    try:
+        data = json.loads(pending_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def drop_pending() -> None:
+    try:
+        pending_file().unlink()
+    except OSError:
+        pass
+
+
+async def flush_pending(url: str, token: str) -> bool:
+    """Дослать список, который не ушёл в прошлый раз из-за сети."""
+    data = load_pending()
+    if not data:
+        return False
+    count = len(data.get("white") or []) + len(data.get("regular") or [])
+    print(f"на телефоне лежит неотправленный список ({count} шт.), пробую отправить")
+    if await publish(url, token, data):
+        drop_pending()
+        print("неотправленный список дошёл — файл убран")
+        return True
+    print("и сейчас не ушёл — оставляю на следующий раз")
+    return False
+
+
+async def diag_site(url: str, token: str) -> int:
+    """Быстро: доходит ли телефон до сайта (DNS, TCP, /alive).
+
+    Полный прогон идёт минуты. Если сеть оператора не пускает сам домен, лучше
+    узнать это за пятнадцать секунд, чем после «проверено 8 за 390 с».
+    """
+    host = urlsplit(url).hostname or ""
+    if not host:
+        print("не задан ALIVE_URL")
+        return 2
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, 443, type=socket.SOCK_STREAM
+        )
+    except OSError as exc:
+        print(f"DNS {host}: не разрешается ({type(exc).__name__})")
+        return 1
+    v4 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET})
+    v6 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET6})
+    print(f"DNS {host}: IPv4 {v4 or '—'}, IPv6 {v6 or '—'}")
+    sem = asyncio.Semaphore(1)
+    for label, addrs in (("IPv4", v4), ("IPv6", v6)):
+        if not addrs:
+            continue
+        ok = await tcp_alive(addrs[0], 443, 8.0, sem)
+        print(f"TCP 443 по {label} ({addrs[0]}): {'открыт' if ok else 'НЕ открывается'}")
+    if not token:
+        print("ALIVE_TOKEN не задан — /alive не проверяю")
+        return 0
+    status = 0
+    try:
+        timeout = aiohttp.ClientTimeout(total=25, connect=12, sock_read=12)
+        async with aiohttp.ClientSession(
+            timeout=timeout, connector=site_connector()
+        ) as session:
+            async with session.get(url, headers={"x-alive-token": token}) as response:
+                status = response.status
+                body = await response.text()
+        print(f"GET /alive по IPv4: HTTP {status} {body[:160]}")
+        return 0 if status == 200 else 1
+    except Exception as exc:  # noqa: BLE001 — диагностика, а не проверка
+        print(f"GET /alive по IPv4: не дошёл ({type(exc).__name__})")
+        return 1
+
+
 async def run(args: argparse.Namespace) -> int:
     url = args.url or os.getenv("ALIVE_URL", "")
     token = args.token or os.getenv("ALIVE_TOKEN", "")
+
+    # Быстрая диагностика сети: доходит ли телефон до самого сайта.
+    if args.check_site:
+        return await diag_site(url, token)
+
+    # Только досылка отложенного списка: без sing-box и без проверок.
+    if args.publish_pending:
+        if not url or not token:
+            print("не заданы ALIVE_URL / ALIVE_TOKEN")
+            return 2
+        if args.dry_run:
+            print("dry-run: не отправляю")
+            return 0
+        if not load_pending():
+            print("нечего отправлять: отложенного списка нет")
+            return 0
+        return 0 if await flush_pending(url, token) else 1
 
     # Только очистка, без проверки: так убирают пул, собранный через VPN.
     if args.clear_phone:
@@ -546,6 +691,10 @@ async def run(args: argparse.Namespace) -> int:
             print("dry-run: очистка не отправлена")
             return 0
         return 0 if await clear_phone(url, token) else 1
+
+    # Отложенный список — первым делом: он уже проверен, терять его незачем.
+    if url and token and not args.dry_run:
+        await flush_pending(url, token)
 
     checker = Checker(args.singbox, concurrency=args.concurrency, timeout=args.timeout)
     if not checker.available:
@@ -558,8 +707,10 @@ async def run(args: argparse.Namespace) -> int:
     pool_hosts: set[str] = set()
 
     # Шаг 1: текущий пул — его серверы идут первыми и в прежнем порядке.
+    # pool_loaded: пул реально прочитан, а не «собираем с нуля» после таймаута.
+    pool_loaded = bool(args.fresh)
     if not args.fresh:
-        pool_white, pool_regular = await fetch_pool(url, token)
+        pool_white, pool_regular, pool_loaded = await fetch_pool(url, token)
         # Старый пул тоже чистим: всё, что не 443/80 или UDP, больше не держим.
         pool_items = [item for item in parse_many(pool_white) if is_mobile(item)]
         pool_regular_items = [item for item in parse_many(pool_regular) if is_mobile(item)]
@@ -584,7 +735,9 @@ async def run(args: argparse.Namespace) -> int:
     c_url = args.candidates or candidates_url(url)
     if need_white:
         async with aiohttp.ClientSession(
-            timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
+            timeout=timeout,
+            connector=site_connector(),
+            headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, source = await candidate_uris(
                 session, "white", WHITELIST_SOURCES, c_url, token
@@ -622,7 +775,9 @@ async def run(args: argparse.Namespace) -> int:
 
     if need_regular:
         async with aiohttp.ClientSession(
-            timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
+            timeout=timeout,
+            connector=site_connector(),
+            headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, _ = await candidate_uris(
                 session, "regular", REGULAR_SOURCES, c_url, token
@@ -682,7 +837,23 @@ async def run(args: argparse.Namespace) -> int:
     if not url or not token:
         print("не заданы ALIVE_URL / ALIVE_TOKEN")
         return 2
-    return 0 if await publish(url, token, payload) else 1
+
+    # Пул не прочитан, а нашли мало: отправка заменила бы в подписке весь
+    # телефонный пул этим огрызком. Откладываем список — он дошлётся, когда
+    # сайт ответит и пул получится перепроверить.
+    if not pool_loaded and payload["alive"] < POOL_UNKNOWN_FLOOR:
+        print(
+            f"пул не прочитан, а проверку прошли всего {payload['alive']} — "
+            "не перетираю прошлый список в подписке"
+        )
+        save_pending(payload)
+        return 1
+
+    if await publish(url, token, payload):
+        drop_pending()
+        return 0
+    save_pending(payload)
+    return 1
 
 
 def main() -> int:
@@ -712,6 +883,10 @@ def main() -> int:
     parser.add_argument("--fresh", action="store_true")
     # --clear-phone: стереть пул с телефона и выйти (прогон через VPN не считается)
     parser.add_argument("--clear-phone", action="store_true")
+    # --publish-pending: только дослать отложенный список, без проверок
+    parser.add_argument("--publish-pending", action="store_true")
+    # --check-site: быстрая диагностика — доходит ли телефон до сайта
+    parser.add_argument("--check-site", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.
