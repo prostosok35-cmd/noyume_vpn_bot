@@ -22,6 +22,15 @@ const PROFILE_TITLE = "Noyume VPN";
 // Кнопка поддержки в карточке подписки (Happ/Incy): ссылка на Telegram
 // показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
 const SUPPORT_URL = "https://t.me/noyume_vpn_bot";
+// Подписка привязана к аккаунту Telegram (id из initData), а не к ссылке-ключу.
+// Бесплатно — 3 устройства. Дополнительное устройство: 10 звёзд на 30 дней
+// (Telegram Stars, валюта XTR). Купленные слоты складываются и продлеваются.
+const BASE_DEVICES = 3;
+const SLOT_STARS = 10;
+const SLOT_DAYS = 30;
+// Подпись initData принимаем недельной давности: вкладка мини-приложения
+// может быть открыта долго, а старые данные всё равно не нужны.
+const INITDATA_MAX_AGE_SEC = 7 * 86400;
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 150;
@@ -68,30 +77,110 @@ function newToken() {
   return out;
 }
 
-/**
- * Владелец ссылки. В Telegram это id пользователя из initData: он не меняется,
- * поэтому и ссылка остаётся той же при каждом открытии.
- */
-function telegramOwner(request) {
-  const raw = request.headers.get("X-Telegram-Init-Data") || "";
-  if (!raw) return "";
-  try {
-    const user = JSON.parse(new URLSearchParams(raw).get("user") || "{}");
-    return user && user.id ? "tg:" + String(user.id).slice(0, 40) : "";
-  } catch (e) {
-    return "";
-  }
+function utf8(text) {
+  return new TextEncoder().encode(text);
 }
 
-/** Браузер вне Telegram: ключ устройства, который страница хранит в localStorage. */
-function deviceOwner(request) {
+function toHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let out = "";
+  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+  return out;
+}
+
+async function hmacSha256(keyBytes, msgBytes) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return crypto.subtle.sign("HMAC", key, msgBytes);
+}
+
+function sameHex(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Аккаунт Telegram из initData — только после проверки подписи ботом.
+ * Подпись: HMAC-SHA256(ключ = HMAC-SHA256("WebAppData", токен бота), данные).
+ * Без проверки любой, зная чужой id, забрал бы чужую подписку.
+ */
+async function verifiedTelegram(request, env) {
+  const raw = request.headers.get("X-Telegram-Init-Data") || "";
+  const botToken = (env && env.BOT_TOKEN) || "";
+  if (!raw || !botToken) return null;
+
+  let params;
+  try {
+    params = new URLSearchParams(raw);
+  } catch (e) {
+    return null;
+  }
+  const hash = String(params.get("hash") || "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hash)) return null;
+
+  const secret = await hmacSha256(utf8("WebAppData"), utf8(botToken));
+  const pairs = [];
+  for (const [key, value] of params) if (key !== "hash") pairs.push([key, value]);
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  // Новые клиенты добавляют поле signature — часть библиотек исключает его
+  // из проверки, часть нет. Принимаем оба варианта.
+  let ok = false;
+  for (const skip of [null, "signature"]) {
+    const text = pairs
+      .filter((pair) => pair[0] !== skip)
+      .map((pair) => pair[0] + "=" + pair[1])
+      .join("\n");
+    if (sameHex(toHex(await hmacSha256(secret, utf8(text))), hash)) {
+      ok = true;
+      break;
+    }
+  }
+  if (!ok) return null;
+
+  const authDate = Number(params.get("auth_date") || 0);
+  if (!authDate || Date.now() / 1000 - authDate > INITDATA_MAX_AGE_SEC) return null;
+
+  let user;
+  try {
+    user = JSON.parse(params.get("user") || "{}");
+  } catch (e) {
+    return null;
+  }
+  if (!user || !user.id) return null;
+
+  return {
+    id: String(user.id).slice(0, 24),
+    name: [user.first_name, user.last_name].filter(Boolean).join(" ").slice(0, 60),
+    username: String(user.username || "").slice(0, 40),
+  };
+}
+
+/** Идентификатор этого устройства (страница хранит его в localStorage). */
+function deviceId(request) {
   const raw = (request.headers.get("X-Device-Id") || "").trim();
-  return SUB_TOKEN_RE.test(raw) ? "dev:" + raw : "";
+  return SUB_TOKEN_RE.test(raw) ? raw : "";
+}
+
+/** Понятная подпись устройства: «iPhone», «Android», «Desktop» от Telegram. */
+function deviceLabel(request) {
+  const raw = (request.headers.get("X-Device-Name") || "").trim();
+  return /^[\w .()\-]{1,40}$/.test(raw) ? raw : "";
 }
 
 async function ensureSubs(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS subs (token TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS devices (telegram_id TEXT NOT NULL, device TEXT NOT NULL, token TEXT NOT NULL, label TEXT, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (telegram_id, device))"
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS slots (charge_id TEXT PRIMARY KEY, telegram_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, stars INTEGER NOT NULL)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE INDEX IF NOT EXISTS slots_tg ON slots (telegram_id, expires_at)"
   ).run();
 }
 
@@ -120,25 +209,241 @@ async function tokenForOwner(env, owner) {
   }
 }
 
-/** Ключ для текущего открытия: Telegram-аккаунт или браузер. Пусто — не опознали. */
-async function personalToken(request, env) {
-  const owner = telegramOwner(request) || deviceOwner(request);
-  return owner ? tokenForOwner(env, owner) : "";
+/** Сколько дополнительных устройств оплачено сейчас (слоты живут 30 дней). */
+async function activeSlots(env, telegramId) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT COUNT(*) AS n, MAX(expires_at) AS until FROM slots WHERE telegram_id = ? AND expires_at > ?"
+    )
+      .bind(telegramId, Date.now())
+      .first();
+    return { count: Number(row && row.n) || 0, until: Number(row && row.until) || 0 };
+  } catch (e) {
+    return { count: 0, until: 0 };
+  }
 }
 
-/** Существует ли ключ: личный из D1 или старый общий. Обновляет «последний визит». */
-async function tokenValid(env, token) {
-  if (!token) return false;
-  if (token === LEGACY_SUB_TOKEN) return true;
-  if (!env || !env.DB || !SUB_TOKEN_RE.test(token)) return false;
+/** Лимит устройств: 3 бесплатно + докупленные. */
+async function deviceLimit(env, telegramId) {
+  const slots = await activeSlots(env, telegramId);
+  return BASE_DEVICES + slots.count;
+}
+
+/**
+ * Ключ для устройства в аккаунте Telegram.
+ * Первое устройство забирает уже существующий ключ аккаунта (tg:<id>) — ссылка,
+ * которую человек уже добавил в Happ, не меняется. Каждое следующее получает
+ * собственный ключ, поэтому устройство можно отвязать, не трогая остальные.
+ */
+async function issueForTelegram(env, account, device, label) {
+  if (!env || !env.DB || !device) return { token: "", reason: "unavailable" };
   try {
     await ensureSubs(env);
-    const row = await env.DB.prepare("SELECT 1 AS ok FROM subs WHERE token = ?").bind(token).first();
-    if (!row) return false;
-    await env.DB.prepare("UPDATE subs SET last_seen = ? WHERE token = ?").bind(Date.now(), token).run();
-    return true;
+    const tgId = account.id;
+    const existing = await env.DB.prepare(
+      "SELECT token, revoked FROM devices WHERE telegram_id = ? AND device = ?"
+    )
+      .bind(tgId, device)
+      .first();
+
+    const active = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM devices WHERE telegram_id = ? AND revoked = 0"
+    )
+      .bind(tgId)
+      .first();
+    const used = Number(active && active.n) || 0;
+    const limit = await deviceLimit(env, tgId);
+
+    if (existing && Number(existing.revoked) === 0) {
+      await env.DB.prepare("UPDATE devices SET last_seen = ? WHERE telegram_id = ? AND device = ?")
+        .bind(Date.now(), tgId, device)
+        .run();
+      return { token: existing.token };
+    }
+    if (used >= limit) return { token: "", reason: "limit" };
+
+    if (existing) {
+      // Отвязанное устройство возвращается по той же ссылке — ключ не меняем.
+      await env.DB.prepare("UPDATE devices SET revoked = 0, last_seen = ? WHERE telegram_id = ? AND device = ?")
+        .bind(Date.now(), tgId, device)
+        .run();
+      await env.DB.prepare("INSERT OR IGNORE INTO subs (token, owner, created_at, last_seen) VALUES (?, ?, ?, ?)")
+        .bind(existing.token, "tg:" + tgId + ":" + device, Date.now(), Date.now())
+        .run();
+      return { token: existing.token };
+    }
+
+    // Булево «основное устройство» — единственный ключ без суффикса устройства.
+    const token =
+      used === 0
+        ? await tokenForOwner(env, "tg:" + tgId)
+        : await tokenForOwner(env, "tg:" + tgId + ":" + device);
+    if (!token) return { token: "", reason: "unavailable" };
+
+    const now = Date.now();
+    if (existing) {
+      await env.DB.prepare(
+        "UPDATE devices SET token = ?, revoked = 0, last_seen = ? WHERE telegram_id = ? AND device = ?"
+      )
+        .bind(token, now, tgId, device)
+        .run();
+    } else {
+      await env.DB.prepare(
+        "INSERT OR REPLACE INTO devices (telegram_id, device, token, label, created_at, last_seen, revoked) VALUES (?, ?, ?, ?, ?, ?, 0)"
+      )
+        .bind(tgId, device, token, String(label || "").slice(0, 40), now, now)
+        .run();
+    }
+    return { token };
   } catch (e) {
-    return false;
+    return { token: "", reason: "unavailable" };
+  }
+}
+
+/** Отвязывает устройство: его личный ключ перестаёт работать. */
+async function revokeDevice(env, telegramId, device) {
+  if (!env || !env.DB || !device) return { ok: false, reason: "unknown" };
+  try {
+    await ensureSubs(env);
+    const row = await env.DB.prepare(
+      "SELECT token FROM devices WHERE telegram_id = ? AND device = ? AND revoked = 0"
+    )
+      .bind(telegramId, device)
+      .first();
+    if (!row) return { ok: false, reason: "unknown" };
+    const owner = await env.DB.prepare("SELECT owner FROM subs WHERE token = ?").bind(row.token).first();
+    if (owner && String(owner.owner) === "tg:" + telegramId) {
+      // Основной ключ аккаунта общий с ботом — его не удаляем.
+      return { ok: false, reason: "primary" };
+    }
+    // Строку ключа не трогаем: вернуть устройство можно по той же ссылке.
+    await env.DB.prepare("UPDATE devices SET revoked = 1 WHERE telegram_id = ? AND device = ?")
+      .bind(telegramId, device)
+      .run();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, reason: "unknown" };
+  }
+}
+
+/** Активные устройства аккаунта: по порядку добавления, текущее отмечено. */
+async function deviceSummary(env, telegramId, currentToken) {
+  const limit = await deviceLimit(env, telegramId);
+  const slots = await activeSlots(env, telegramId);
+  let rows = [];
+  try {
+    const res = await env.DB.prepare(
+      "SELECT device, token, label, created_at, last_seen FROM devices WHERE telegram_id = ? AND revoked = 0 ORDER BY created_at ASC, device ASC"
+    )
+      .bind(telegramId)
+      .all();
+    rows = (res && res.results) || [];
+  } catch (e) {
+    rows = [];
+  }
+  const items = rows.map((row, index) => ({
+    id: row.device,
+    label: row.label || "",
+    created_at: Number(row.created_at) || 0,
+    last_seen: Number(row.last_seen) || 0,
+    current: Boolean(currentToken && row.token === currentToken),
+    primary: index === 0,
+  }));
+  return {
+    limit,
+    used: items.length,
+    extra: slots.count,
+    paid_until: slots.until ? new Date(slots.until).toISOString() : "",
+    price_stars: SLOT_STARS,
+    days: SLOT_DAYS,
+    items,
+  };
+}
+
+/**
+ * Состояние ключа подписки: существует ли, не отвязано ли устройство и
+ * укладывается ли оно в оплаченный лимит.
+ */
+async function subState(env, token) {
+  if (!token) return { ok: false, reason: "unknown" };
+  if (token === LEGACY_SUB_TOKEN) return { ok: true, legacy: true };
+  if (!env || !env.DB || !SUB_TOKEN_RE.test(token)) return { ok: false, reason: "unknown" };
+  try {
+    await ensureSubs(env);
+    const row = await env.DB.prepare("SELECT owner FROM subs WHERE token = ?").bind(token).first();
+    if (!row) return { ok: false, reason: "unknown" };
+    await env.DB.prepare("UPDATE subs SET last_seen = ? WHERE token = ?").bind(Date.now(), token).run();
+
+    const owner = String(row.owner || "");
+    const match = /^tg:(\d{1,24}):([A-Za-z0-9_-]{16,64})$/.exec(owner);
+    if (match) {
+      const dev = await env.DB.prepare(
+        "SELECT revoked, created_at FROM devices WHERE telegram_id = ? AND device = ?"
+      )
+        .bind(match[1], match[2])
+        .first();
+      if (!dev) return { ok: false, reason: "unknown" };
+      if (Number(dev.revoked)) return { ok: false, reason: "revoked" };
+      const older = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM devices WHERE telegram_id = ? AND revoked = 0 AND created_at < ?"
+      )
+        .bind(match[1], Number(dev.created_at) || 0)
+        .first();
+      const limit = await deviceLimit(env, match[1]);
+      if (Number(older && older.n) >= limit) return { ok: false, reason: "limit" };
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, reason: "unknown" };
+  }
+}
+
+/** Ключ текущего открытия: аккаунт Telegram или (в браузере) это устройство. */
+async function personalToken(env, account, device, label) {
+  if (account) {
+    const issued = await issueForTelegram(env, account, device, label);
+    return issued.token;
+  }
+  return device ? tokenForOwner(env, "dev:" + device) : "";
+}
+
+/**
+ * Счёт на дополнительное устройство в звёздах Telegram (XTR).
+ * Ссылку открывает мини-приложение (openInvoice) или кнопка в боте.
+ */
+async function slotInvoiceLink(env, telegramId) {
+  const payload = "slot:" + telegramId + ":" + newToken().slice(0, 10);
+  const res = await tgApi(env, "createInvoiceLink", {
+    title: "Noyume VPN · ещё одно устройство",
+    description:
+      "Дополнительное устройство для вашей подписки на " + SLOT_DAYS + " дней. Лимит вырастет сразу после оплаты.",
+    payload: payload,
+    currency: "XTR",
+    prices: [{ label: "Ещё одно устройство · " + SLOT_DAYS + " дней", amount: SLOT_STARS }],
+  });
+  return res && res.ok ? String(res.result || "") : "";
+}
+
+/** Засчитывает оплату: слот живёт 30 дней, продление прибавляется к текущему сроку. */
+async function addSlot(env, telegramId, chargeId, stars) {
+  if (!env || !env.DB) return { ok: false };
+  try {
+    await ensureSubs(env);
+    const row = await env.DB.prepare("SELECT MAX(expires_at) AS until FROM slots WHERE telegram_id = ?")
+      .bind(telegramId)
+      .first();
+    const now = Date.now();
+    const base = Math.max(now, Number(row && row.until) || 0);
+    const expires = base + SLOT_DAYS * 86400 * 1000;
+    const res = await env.DB.prepare(
+      "INSERT OR IGNORE INTO slots (charge_id, telegram_id, created_at, expires_at, stars) VALUES (?, ?, ?, ?, ?)"
+    )
+      .bind(chargeId, telegramId, now, expires, stars)
+      .run();
+    const saved = res && res.meta ? Number(res.meta.changes) > 0 : true;
+    return { ok: true, saved, expires_at: expires };
+  } catch (e) {
+    return { ok: false };
   }
 }
 
@@ -221,6 +526,19 @@ transition:.22s ease;pointer-events:none;z-index:9}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .skeleton{height:54px;border-radius:16px;background:linear-gradient(90deg,rgba(255,255,255,.04),rgba(255,255,255,.1),rgba(255,255,255,.04));background-size:220% 100%;animation:sh 1.4s infinite}
 @keyframes sh{from{background-position:120% 0}to{background-position:-120% 0}}
+.who{font-size:13.5px;font-weight:650;margin-bottom:6px}
+.dev-count{font-size:12.5px;color:var(--muted);margin-bottom:12px;line-height:1.5}
+.dev-list{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
+.dev{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:14px;background:rgba(255,255,255,.05);border:1px solid rgba(167,139,250,.14)}
+.dev-main{flex:1;min-width:0}
+.dev-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev-sub{font-size:11px;color:var(--muted);margin-top:2px}
+.dev .badge{font-size:10px;font-weight:700;color:#0a0f2e;background:linear-gradient(135deg,#4ade80,#22c55e);padding:3px 8px;border-radius:999px}
+.dev button{flex:none;background:rgba(248,113,113,.14);border:1px solid rgba(248,113,113,.35);color:#ffb4b4;border-radius:10px;padding:6px 10px;font-size:11.5px;cursor:pointer}
+.buy-btn{width:100%;margin-top:4px}
+.buy-btn[disabled]{opacity:.55}
+.login-card{display:none}
+.login-card p{margin:0 0 4px;font-size:13px;line-height:1.55;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -229,7 +547,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
 <div class="brand"><div class="logo">🛡</div><div>Noyume VPN</div></div>
 <div class="pill"><span class="dot" id="statusDot"></span><span id="statusText">загрузка…</span></div>
 </header>
-<section class="card">
+<section class="card" id="linkCard">
 <div class="label">Ваша личная ссылка</div>
 <div class="key">
 <div class="key-text" id="subUrl">…</div>
@@ -240,8 +558,21 @@ transition:.22s ease;pointer-events:none;z-index:9}
 <a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
 <a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
 </div>
-<div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
+<div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту Telegram и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
 <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
+</section>
+<section class="card login-card" id="loginCard">
+<div class="label">Вход по аккаунту</div>
+<p id="loginText">Откройте приложение через бота @noyume_vpn_bot — подписка привяжется к вашему аккаунту Telegram.</p>
+<a class="btn primary" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Открыть бота</a>
+</section>
+<section class="card" id="devicesCard" style="display:none;margin-top:14px">
+<div class="label">Аккаунт и устройства</div>
+<div class="who" id="who">—</div>
+<div class="dev-count" id="devCount">—</div>
+<div class="dev-list" id="devList"></div>
+<button class="btn primary buy-btn" id="buyBtn" type="button">Добавить устройство · 10 ⭐</button>
+<div class="hint" id="devHint"></div>
 </section>
 <section class="stats">
 <div class="stat"><b id="statServers">—</b><span>серверов</span></div>
@@ -275,6 +606,11 @@ transition:.22s ease;pointer-events:none;z-index:9}
   var headers = {};
   if (initData) headers['X-Telegram-Init-Data'] = initData;
   if (deviceId) headers['X-Device-Id'] = deviceId;
+  headers['X-Device-Name'] = (function () {
+    var names = { android: 'Android', ios: 'iPhone', tdesktop: 'Компьютер', macos: 'Mac', web: 'Браузер', weba: 'Браузер', webk: 'Браузер' };
+    var platform = tg && tg.platform ? String(tg.platform) : '';
+    return names[platform] || (platform ? platform.slice(0, 20) : 'Браузер');
+  })();
   var data = null;
 
   function $(id) { return document.getElementById(id); }
@@ -284,8 +620,101 @@ transition:.22s ease;pointer-events:none;z-index:9}
   }
   function haptic(type) { try { tg && tg.HapticFeedback && tg.HapticFeedback.impactOccurred(type); } catch (e) {} }
 
+  function fmtDate(ts) {
+    if (!ts) return '';
+    try { return new Date(ts).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }); } catch (e) { return ''; }
+  }
+
+  function revoke(id, btn) {
+    btn.disabled = true;
+    fetch('/api/device/revoke', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+      body: JSON.stringify({ device: id })
+    })
+      .then(function (res) { if (!res.ok) throw new Error('Не удалось отвязать'); return res.json(); })
+      .then(function () { toast('Устройство отвязано'); haptic('light'); load(); })
+      .catch(function (err) { btn.disabled = false; toast(String(err.message || err)); });
+  }
+
+  function renderDevices() {
+    var card = $('devicesCard');
+    var d = data && data.devices;
+    if (!d) { card.style.display = 'none'; return; }
+    card.style.display = 'block';
+
+    var acc = data.account || {};
+    var who = acc.name || 'Telegram';
+    if (acc.username) who += ' · @' + acc.username;
+    if (acc.id) who += ' · ID ' + acc.id;
+    $('who').textContent = who;
+    $('devCount').textContent = 'Устройства: ' + d.used + ' из ' + d.limit +
+      (d.extra ? ' (доп. слотов: ' + d.extra + ')' : '') +
+      (d.paid_until ? ', доп. до ' + fmtDate(d.paid_until) : '');
+
+    var list = $('devList');
+    list.innerHTML = '';
+    (d.items || []).forEach(function (item) {
+      var row = document.createElement('div'); row.className = 'dev';
+      var main = document.createElement('div'); main.className = 'dev-main';
+      var name = document.createElement('div'); name.className = 'dev-name';
+      name.textContent = item.label || (item.primary ? 'Основное устройство' : 'Устройство');
+      var sub = document.createElement('div'); sub.className = 'dev-sub';
+      sub.textContent = (item.current ? 'это устройство · ' : '') + 'добавлено ' + (fmtDate(item.created_at) || '—');
+      main.appendChild(name); main.appendChild(sub); row.appendChild(main);
+
+      if (item.current) {
+        var badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = 'СЕЙЧАС';
+        row.appendChild(badge);
+      } else if (!item.primary) {
+        var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Отвязать';
+        btn.addEventListener('click', function () { revoke(item.id, btn); });
+        row.appendChild(btn);
+      }
+      list.appendChild(row);
+    });
+
+    $('devHint').textContent = 'Свободных слотов: ' + Math.max(0, d.limit - d.used) +
+      '. Ещё одно устройство — ' + d.price_stars + ' ⭐ на ' + d.days + ' дней (продлевается покупкой ещё раз).';
+  }
+
+  function buy() {
+    if (!tg || !tg.openInvoice) { toast('Покупка — в приложении Telegram'); return; }
+    var btn = $('buyBtn');
+    btn.disabled = true;
+    fetch('/api/buy', { method: 'POST', headers: headers })
+      .then(function (res) {
+        if (!res.ok) throw new Error(res.status === 401 ? 'Откройте приложение через Telegram' : 'Не удалось создать счёт');
+        return res.json();
+      })
+      .then(function (json) {
+        tg.openInvoice(json.invoice_link, function (status) {
+          btn.disabled = false;
+          if (status === 'paid') { toast('Устройство добавлено'); haptic('medium'); load(); }
+          else if (status === 'pending') { toast('Платёж обрабатывается'); load(); }
+          else if (status === 'cancelled') { toast('Оплата отменена'); }
+          else { toast('Оплата не прошла'); }
+        });
+      })
+      .catch(function (err) { btn.disabled = false; toast(String(err.message || err)); });
+  }
+
   function render() {
     if (!data) return;
+    var missing = !data.subscription_url;
+    $('linkCard').style.display = missing ? 'none' : 'block';
+    $('loginCard').style.display = missing ? 'block' : 'none';
+    if (missing) {
+      $('loginText').textContent = data.account
+        ? 'Лимит устройств исчерпан. Добавьте ещё одно устройство ниже — или отвяжите старое, чтобы освободить слот.'
+        : 'Ссылка выдаётся по аккаунту Telegram. Откройте приложение через бота @noyume_vpn_bot — подписка привяжется к аккаунту.';
+      renderDevices();
+      $('statusText').textContent = data.account ? 'нужно устройство' : 'нет входа';
+      $('statusDot').classList.add('bad');
+      $('statServers').textContent = (data.servers || []).length;
+      $('statUpd').textContent = data.interval_min + ' мин';
+      return;
+    }
     $('subUrl').textContent = data.subscription_url;
     $('subUrl').title = data.personal ? 'Личная ссылка — не меняется' : 'Откройте приложение из Telegram, чтобы получить личную ссылку';
     $('happBtn').href = data.happ;
@@ -329,6 +758,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
     }
 
     $('footer').textContent = 'Временный режим Cloudflare · без проверки пинга · обновление каждые ' + data.interval_min + ' мин';
+    renderDevices();
   }
 
   function load() {
@@ -365,6 +795,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
       .catch(function () { toast('QR недоступен'); });
   });
 
+  $('buyBtn').addEventListener('click', function () { haptic('light'); buy(); });
   $('refreshBtn').addEventListener('click', function () { haptic('light'); load(); toast('Обновлено'); });
   ['happBtn', 'incyBtn'].forEach(function (id) { $(id).addEventListener('click', function () { haptic('medium'); }); });
 
@@ -702,17 +1133,34 @@ function buildSubscription(items) {
 
 async function payload(request, base, env) {
   const items = await servers(base, env);
-  // Свой ключ — если узнали пользователя; иначе старый общий, чтобы ничего не сломалось.
-  const personal = await personalToken(request, env);
-  const token = personal || LEGACY_SUB_TOKEN;
-  const url = base + "/sub/" + token;
+  const account = await verifiedTelegram(request, env);
+  const device = deviceId(request);
+
+  let token = "";
+  let reason = "";
+  if (account) {
+    const issued = await issueForTelegram(env, account, device, deviceLabel(request));
+    token = issued.token;
+    reason = issued.reason || "";
+  } else if (device) {
+    token = await tokenForOwner(env, "dev:" + device);
+  }
+
+  const url = token ? base + "/sub/" + token : "";
+  const devices = account ? await deviceSummary(env, account.id, token) : null;
+
   return {
     title: PROFILE_TITLE,
     subscription_url: url,
     token: token,
-    personal: Boolean(personal),
-    happ: "happ://add/" + url,
-    incy: "incy://add/" + url,
+    personal: Boolean(token),
+    account: account ? { id: account.id, name: account.name, username: account.username } : null,
+    login_required: !token && Boolean(account),
+    limit_reached: reason === "limit",
+    devices,
+    price: { stars: SLOT_STARS, days: SLOT_DAYS },
+    happ: url ? "happ://add/" + url : "",
+    incy: url ? "incy://add/" + url : "",
     demo: false,
     mode: "cloudflare",
     interval_min: UPDATE_INTERVAL_MIN,
@@ -755,7 +1203,8 @@ function startText(base, token) {
     "<b>Noyume VPN</b>\n\n" +
     "Ваша личная подписка — одна постоянная ссылка:\n" +
     "<code>" + escapeHtml(base + "/sub/" + token) + "</code>\n\n" +
-    "Добавьте её в Happ или Incy: серверы обновляются автоматически."
+    "Добавьте её в Happ или Incy: серверы обновляются автоматически.\n\n" +
+    "Команда /devices — сколько устройств подключено и как добавить ещё одно."
   );
 }
 
@@ -773,13 +1222,67 @@ async function handleTelegram(request, env, base) {
     return new Response("ok");
   }
 
+  // Telegram запрашивает подтверждение оплаты и ждёт ответ 10 секунд.
+  const pay = update && update.pre_checkout_query;
+  if (pay) {
+    const parts = String(pay.invoice_payload || "").split(":");
+    const ok =
+      parts[0] === "slot" &&
+      String(pay.from && pay.from.id) === parts[1] &&
+      pay.currency === "XTR" &&
+      Number(pay.total_amount) === SLOT_STARS;
+    await tgApi(
+      env,
+      "answerPreCheckoutQuery",
+      ok
+        ? { pre_checkout_query_id: pay.id, ok: true }
+        : { pre_checkout_query_id: pay.id, ok: false, error_message: "Счёт устарел — откройте покупку заново." }
+    );
+    return new Response("ok");
+  }
+
   const msg = (update && (update.message || update.edited_message)) || null;
-  if (!msg || !msg.chat || msg.chat.type !== "private" || !msg.text) return new Response("ok");
+  if (!msg || !msg.chat || msg.chat.type !== "private") return new Response("ok");
+
+  // Оплаченный счёт: звёзды списаны, нужно выдать слот устройства.
+  const sp = msg.successful_payment;
+  if (sp) {
+    const parts = String(sp.invoice_payload || "").split(":");
+    const tgId = String(msg.from && msg.from.id);
+    let text = "Платёж получен, но не удалось его зачесть. Напишите /help.";
+    if (
+      parts[0] === "slot" &&
+      parts[1] === tgId &&
+      sp.currency === "XTR" &&
+      Number(sp.total_amount) === SLOT_STARS
+    ) {
+      const chargeId = sp.telegram_payment_charge_id || "manual:" + tgId + ":" + Date.now();
+      const added = await addSlot(env, tgId, chargeId, SLOT_STARS);
+      if (added.ok) {
+        const limit = await deviceLimit(env, tgId);
+        text =
+          "<b>Оплата прошла — устройство добавлено.</b>\n\n" +
+          "Теперь на аккаунт можно подключить " +
+          limit +
+          " устройств(а). Откройте приложение: там ваша ссылка и список устройств.";
+      }
+    }
+    let sent = await tgApi(env, "sendMessage", {
+      chat_id: msg.chat.id,
+      text: text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: [[{ text: "Открыть приложение", web_app: { url: base + "/" } }]] },
+    });
+    if (!sent || !sent.ok) sent = await tgApi(env, "sendMessage", { chat_id: msg.chat.id, text: text, parse_mode: "HTML" });
+    return new Response("ok");
+  }
+
+  if (!msg.text) return new Response("ok");
 
   const chatId = msg.chat.id;
+  const tgId = String(chatId);
   const command = String(msg.text).trim().split(/[\s@]/)[0].toLowerCase();
-  const known = command === "/start" || command === "/help" || command === "/link" || command === "/app";
-  const token = await tokenForOwner(env, "tg:" + String(chatId));
+  const token = await tokenForOwner(env, "tg:" + tgId);
 
   if (!token) {
     await tgApi(env, "sendMessage", {
@@ -789,13 +1292,41 @@ async function handleTelegram(request, env, base) {
     return new Response("ok");
   }
 
+  if (command === "/buy" || command === "/devices") {
+    const limit = await deviceLimit(env, tgId);
+    const link = await slotInvoiceLink(env, tgId);
+    const body =
+      "<b>Устройства подписки</b>\n\n" +
+      "На аккаунт можно подключить " +
+      limit +
+      " устройств(а). В Happ/Incy удобнее смотреть в приложении: вкладка «Устройства».\n\n" +
+      "Ещё одно устройство — " +
+      SLOT_STARS +
+      " ⭐ Telegram на " +
+      SLOT_DAYS +
+      " дней. Продлевается покупкой ещё раз.";
+    const reply = { chat_id: chatId, text: body, parse_mode: "HTML", link_preview_options: { is_disabled: true } };
+    if (link) {
+      await tgApi(env, "sendMessage", {
+        ...reply,
+        reply_markup: { inline_keyboard: [[{ text: "Добавить устройство · " + SLOT_STARS + " ⭐", url: link }]] },
+      });
+    } else {
+      await tgApi(env, "sendMessage", { ...reply, text: body + "\n\nСчёт сейчас не создаётся, попробуйте позже." });
+    }
+    return new Response("ok");
+  }
+
+  const known = command === "/start" || command === "/help" || command === "/link" || command === "/app";
   const reply = {
     chat_id: chatId,
     text: known ? startText(base, token) : "Напишите /start — пришлю вашу личную ссылку.",
     parse_mode: "HTML",
     link_preview_options: { is_disabled: true },
   };
-  const keyboard = { inline_keyboard: [[{ text: "Открыть приложение", web_app: { url: base + "/" } }]] };
+  const keyboard = {
+    inline_keyboard: [[{ text: "Открыть приложение", web_app: { url: base + "/" } }]],
+  };
 
   let sent = await tgApi(env, "sendMessage", { ...reply, reply_markup: keyboard });
   if (!sent || !sent.ok) {
@@ -835,8 +1366,53 @@ export default {
       return handleTelegram(request, env, base);
     }
 
+    // Разовая установка webhook без токена на руках: секреты остаются в Worker.
+    // GET — состояние (getWebhookInfo), POST — переустановить с оплатой звёздами.
+    if (path === "/tg/setup") {
+      if (request.headers.get("x-alive-token") !== ALIVE_TOKEN) return json({ error: "forbidden" }, 403);
+      if (request.method === "GET") return json((await tgApi(env, "getWebhookInfo", {})) || { ok: false });
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const secret = (env && env.TG_WEBHOOK_SECRET) || "";
+      if (!secret) return json({ error: "no webhook secret" }, 503);
+      const res = await tgApi(env, "setWebhook", {
+        url: base + "/tg",
+        secret_token: secret,
+        allowed_updates: ["message", "pre_checkout_query"],
+        drop_pending_updates: false,
+      });
+      return json({ ok: Boolean(res && res.ok), telegram: res }, res && res.ok ? 200 : 502);
+    }
+
     if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });
     if (path === "/api/subscription") return json(await payload(request, base, env));
+
+    // Счёт на дополнительное устройство — только для подтверждённого аккаунта Telegram.
+    if (path === "/api/buy") {
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const account = await verifiedTelegram(request, env);
+      if (!account) return json({ error: "login required" }, 401);
+      const link = await slotInvoiceLink(env, account.id);
+      if (!link) return json({ error: "invoice unavailable" }, 502);
+      return json({ invoice_link: link, stars: SLOT_STARS, days: SLOT_DAYS });
+    }
+
+    // Отвязка устройства: его личный ключ сразу перестаёт работать.
+    if (path === "/api/device/revoke") {
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const account = await verifiedTelegram(request, env);
+      if (!account) return json({ error: "login required" }, 401);
+      let body;
+      try {
+        body = await request.json();
+      } catch (e) {
+        return json({ error: "bad json" }, 400);
+      }
+      const target = String((body && body.device) || "").trim();
+      if (!SUB_TOKEN_RE.test(target)) return json({ error: "bad device" }, 400);
+      const result = await revokeDevice(env, account.id, target);
+      if (!result.ok) return json({ error: result.reason }, result.reason === "primary" ? 409 : 404);
+      return json({ ok: true, devices: await deviceSummary(env, account.id, "") });
+    }
 
     // Приём проверенного списка из GitHub Actions и его состояние.
     if (path === "/alive") {
@@ -885,8 +1461,9 @@ export default {
     }
 
     if (path === "/api/qr") {
-      const qrToken = url.searchParams.get("token") || LEGACY_SUB_TOKEN;
-      if (!(await tokenValid(env, qrToken))) return json({ error: "unknown subscription" }, 404);
+      const qrToken = url.searchParams.get("token") || "";
+      const state = await subState(env, qrToken);
+      if (!state.ok) return json({ error: "unknown subscription" }, 404);
       try {
         return new Response(qrSvg(base + "/sub/" + qrToken), {
           headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store", ...CORS },
@@ -898,8 +1475,18 @@ export default {
 
     const sub = path.match(/^\/sub\/([^/]+)$/);
     if (sub) {
-      if (!(await tokenValid(env, sub[1]))) {
-        return new Response("unknown subscription", { status: 404, headers: { "Content-Type": "text/plain" } });
+      const state = await subState(env, sub[1]);
+      if (!state.ok) {
+        const text =
+          state.reason === "limit"
+            ? "# Лимит устройств исчерпан: добавьте устройство в приложении (" + SLOT_STARS + " звёзд на " + SLOT_DAYS + " дней).\n"
+            : state.reason === "revoked"
+              ? "# Устройство отвязано. Добавьте его снова в приложении.\n"
+              : "unknown subscription\n";
+        return new Response(text, {
+          status: state.reason === "limit" ? 402 : state.reason === "revoked" ? 403 : 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
       }
       const items = await servers(base, env);
       if (!items.length) {
