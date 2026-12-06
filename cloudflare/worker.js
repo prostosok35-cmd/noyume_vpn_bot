@@ -39,8 +39,12 @@ const LAST_SEEN_STEP_MS = 6 * 3600 * 1000;
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 150;
-// 80% — белые списки, 20% — обычные публичные серверы (как запас, они чаще блокируются).
-const WHITE_SHARE = 0.8;
+// 90% — белые списки, 10% — обычные публичные серверы (как запас, они чаще блокируются).
+const WHITE_SHARE = 0.9;
+// Мобильные операторы РФ режут нестандартные порты гораздо охотнее 443. Поэтому
+// в подписку идут только 443/80 и только TCP: UDP-схемы (hysteria/tuic) мобильный
+// оператор часто блокирует целиком.
+const MOBILE_PORTS = new Set([443, 80]);
 // Внутри группы большинство ставим на 443: мобильные операторы режут его реже.
 const PORT443_SHARE = 0.75;
 
@@ -959,19 +963,27 @@ function endpointOf(uri) {
     }
     rest = rest.slice(0, hash);
   }
+  let queryText = "";
   const q = rest.indexOf("?");
-  if (q >= 0) rest = rest.slice(0, q);
+  if (q >= 0) {
+    queryText = rest.slice(q + 1);
+    rest = rest.slice(0, q);
+  }
   rest = rest.trim();
   if (!rest) return null;
 
   let host = "";
   let port = 0;
+  let security = "";
+  let sni = "";
+  let pbk = "";
 
   if (scheme === "vmess") {
     try {
       const cfg = JSON.parse(b64decode(rest));
       host = String(cfg.add || "").trim();
       port = parseInt(cfg.port, 10);
+      sni = String(cfg.sni || cfg.host || "").trim();
       if (!name) name = String(cfg.ps || "");
     } catch (e) {
       return null;
@@ -1001,12 +1013,34 @@ function endpointOf(uri) {
     }
   }
 
+  if (scheme !== "vmess" && queryText) {
+    try {
+      const params = new URLSearchParams(queryText);
+      security = (params.get("security") || "").toLowerCase();
+      sni = params.get("sni") || params.get("peer") || params.get("host") || "";
+      pbk = params.get("pbk") || "";
+    } catch (e) {
+      /* кривой query — конфиг всё равно попробуем */
+    }
+  }
+
   host = host.replace(/\s+/g, "");
   if (!host || host.length > 100 || !/^[a-z0-9._:\-]+$/i.test(host)) return null;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
 
   name = cleanName(name) || host + ":" + port;
-  return { scheme, host, port, name, uri };
+  const reality = security === "reality" || Boolean(pbk);
+  return { scheme, host, port, name, uri, sni, pbk, reality };
+}
+
+/** Только то, что имеет шанс работать на мобильном операторе РФ. */
+function isMobileServer(item) {
+  return Boolean(item) && MOBILE_PORTS.has(item.port) && !UDP_SCHEMES.has(item.scheme);
+}
+
+/** Идентичность сервера для дедупа: хост + SNI + публичный ключ Reality. */
+function identityOf(item) {
+  return (item.host + "|" + (item.sni || "") + "|" + (item.pbk || "")).toLowerCase();
 }
 
 function parseSource(text) {
@@ -1119,26 +1153,41 @@ const UDP_SCHEMES = new Set(["hysteria2", "hy2", "tuic"]);
 
 /**
  * Мобильные операторы РФ обычно не трогают 443 и гораздо охотнее режут
- * нестандартные порты и UDP. Поэтому в начало списка идут TCP-конфиги на 443.
+ * нестандартные порты. Внутри 443 первыми идут Reality-конфиги: их трафик
+ * неотличим от обычного TLS на разрешённом сайте.
  */
 function mobileScore(item) {
-  const udp = UDP_SCHEMES.has(item.scheme) ? 1 : 0;
-  return (item.port === 443 ? 0 : 2) + udp;
+  const port = item.port === 443 ? 0 : 2;
+  const reality = item.reality ? 0 : 1;
+  return port + reality;
 }
 
-/** Собирает и сортирует одну группу источников, отбрасывая повторы host:port. */
+/**
+ * Собирает и сортирует одну группу источников. Оставляет только мобильные
+ * конфиги (443/80, TCP), отбрасывает повторы по host+SNI+pbk и не даёт
+ * одному хосту занять больше двух мест.
+ */
 async function collectGroup(sources, seen) {
   const items = [];
   const lists = await Promise.all(sources.map(fetchSource));
+  const identities = new Set();
+  const perHost = new Map();
 
   for (const list of lists) {
     for (const uri of list) {
       const item = endpointOf(uri);
-      if (!item) continue;
-      // Один хост — одна запись: иначе мёртвый IP с пятью портами съедает пять мест.
-      const key = item.host.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (!isMobileServer(item)) continue;
+      const host = item.host.toLowerCase();
+      const taken = perHost.get(host) || 0;
+      // Хост из другой группы не берём, а внутри группы — не больше двух
+      // записей: иначе один IP с пачкой SNI съест весь список.
+      if (taken === 0 && seen.has(host)) continue;
+      if (taken >= 2) continue;
+      const identity = identityOf(item);
+      if (identities.has(identity)) continue;
+      seen.add(host);
+      identities.add(identity);
+      perHost.set(host, taken + 1);
       items.push(item);
     }
   }
@@ -1155,7 +1204,7 @@ function pick(items, count) {
   return head.concat(other.slice(0, count - head.length));
 }
 
-/** Один общий список для всех: 80% белые + 20% обычные, без повторов host:port. */
+/** Один общий список для всех: 90% белые + 10% обычные, без повторов host:port. */
 async function collect() {
   const seen = new Set();
   const whiteCount = Math.round(MAX_SERVERS * WHITE_SHARE);
@@ -1192,8 +1241,12 @@ async function readAlive(env) {
       }
     }
     if (!items.length) return null;
+    // Даже проверенный пул фильтруем под мобильный: 443/80 и только TCP.
+    // Если подходящих совсем мало, отдаём всё — лучше кривой порт, чем пусто.
+    const mobile = items.filter(isMobileServer);
+    const chosen = mobile.length >= 15 ? mobile : items;
     return {
-      items: relabel(items),
+      items: relabel(chosen),
       updated_at: Number(row.updated_at),
       checked: Number(row.checked) || 0,
     };

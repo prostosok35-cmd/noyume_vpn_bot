@@ -54,6 +54,9 @@ REGULAR_SOURCES = (
 )
 
 UDP_SCHEMES = ("hysteria2", "hy2", "tuic")
+# Мобильные операторы РФ режут нестандартные порты сильнее всего, поэтому пул
+# держим только на 443/80 и только TCP.
+MOBILE_PORTS = (443, 80)
 
 
 async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
@@ -159,11 +162,25 @@ async def check_items(
     return alive
 
 
-def order_key(entry: dict[str, Any]) -> tuple[int, int, int]:
-    """Сначала TCP на 443 (мобильные операторы режут его реже), потом всё остальное."""
+def is_reality(item: dict[str, Any]) -> bool:
+    tls = item["outbound"].get("tls") or {}
+    return bool(tls.get("reality"))
+
+
+def is_mobile(item: dict[str, Any]) -> bool:
+    """Что имеет шанс работать на мобильном операторе РФ: TCP на 443 или 80."""
+    return item["port"] in MOBILE_PORTS and item["scheme"] not in UDP_SCHEMES
+
+
+def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int]:
+    """443 → Reality → TCP → задержка: так выжившее в первую очередь мобильное."""
     item = entry["parsed"]
-    udp = 1 if item["scheme"] in UDP_SCHEMES else 0
-    return (0 if item["port"] == 443 else 2, udp, entry["latency"] or 99999)
+    return (
+        0 if item["port"] == 443 else 2,
+        0 if is_reality(item) else 1,
+        1 if item["scheme"] in UDP_SCHEMES else 0,
+        entry["latency"] or 99999,
+    )
 
 
 async def collect_new(
@@ -187,7 +204,7 @@ async def collect_new(
     for uris in bodies:
         for uri in uris:
             item = parse_uri(uri)
-            if not item:
+            if not item or not is_mobile(item):
                 continue
             host = str(item["host"]).lower()
             if host in skip_hosts or host in seen:
@@ -234,11 +251,13 @@ async def run(args: argparse.Namespace) -> int:
     # Шаг 1: текущий пул — его серверы идут первыми и в прежнем порядке.
     if not args.fresh:
         pool_white, pool_regular = await fetch_pool(url, token)
-        pool_items = parse_many(pool_white)
-        pool_hosts = {str(item["host"]).lower() for item in pool_items + parse_many(pool_regular)}
+        # Старый пул тоже чистим: всё, что не 443/80 или UDP, больше не держим.
+        pool_items = [item for item in parse_many(pool_white) if is_mobile(item)]
+        pool_regular_items = [item for item in parse_many(pool_regular) if is_mobile(item)]
+        pool_hosts = {str(item["host"]).lower() for item in pool_items + pool_regular_items}
         pool_checked = await check_items(checker, pool_items, "пул · белые", retry=True)
         white_alive = pool_checked
-        regular_alive = await check_items(checker, parse_many(pool_regular), "пул · обычные", retry=True)
+        regular_alive = await check_items(checker, pool_regular_items, "пул · обычные", retry=True)
 
     # Шаг 2: добираем недостающее из источников.
     need_white = max(0, args.limit_white - len(white_alive))
