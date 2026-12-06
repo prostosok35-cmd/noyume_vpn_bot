@@ -252,6 +252,12 @@ async function dispatchCheck(env, force) {
   }
 }
 
+// Пока пул обновляет телефон (Termux через мобильную сеть), прогон из Actions
+// его не перетирает: там проверка зарубежная и «живыми» оказываются адреса,
+// которые оператор не пропускает. Через 3 часа без телефона Actions снова берёт
+// обновление на себя — иначе подписка застынет на старом пуле.
+const PHONE_POOL_HOLD_MS = 3 * 3600 * 1000;
+
 /** Пул старше 50 минут — запускаем проверку в фоне, ответ не задерживаем. */
 async function refreshIfStale(env) {
   if (!env || !env.DB) return;
@@ -259,6 +265,8 @@ async function refreshIfStale(env) {
     const row = await env.DB.prepare("SELECT updated_at FROM alive WHERE id = 1").first();
     const updated = Number(row && row.updated_at) || 0;
     if (Date.now() - updated < REFRESH_EVERY_MS) return;
+    const phone = await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind("phone_pool_at").first();
+    if (phone && Date.now() - Number(phone.v) < PHONE_POOL_HOLD_MS) return;
     await dispatchCheck(env, false);
   } catch (e) {
     /* таблицы ещё нет — просто ждём первого ручного прогона */
@@ -1845,6 +1853,19 @@ export default {
       const regular = sanitizeServers(data.regular, 300);
       if (!white.length && !regular.length) return json({ error: "empty" }, 400);
       const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0);
+      // Пул от телефона (Termux): помечаем время, чтобы Actions не перетёр его
+      // своими зарубежными проверками (см. refreshIfStale).
+      if (saved && String(data.origin || "") === "phone") {
+        try {
+          await env.DB.prepare(
+            "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+          )
+            .bind("phone_pool_at", String(Date.now()))
+            .run();
+        } catch (e) {
+          /* метка не критична: пул уже сохранён */
+        }
+      }
       return json(
         saved ? { ok: true, white: white.length, regular: regular.length } : { error: "storage unavailable" },
         saved ? 200 : 503

@@ -471,6 +471,9 @@ async def run(args: argparse.Namespace) -> int:
         "regular": [entry["parsed"]["uri"] for entry in regular_alive[: args.limit_regular]],
         "checked": checked,
         "alive": min(len(white_alive), args.limit_white) + min(len(regular_alive), args.limit_regular),
+        # "phone" — прогон с телефона (см. scripts/termux_check.sh): воркер тогда
+        # не даёт Actions перетереть пул зарубежными проверками.
+        "origin": args.origin,
     }
     print(
         f"итог: проверено {checked} за {int(time.monotonic() - started)} с, "
@@ -518,6 +521,8 @@ def main() -> int:
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.
     parser.add_argument("--no-ru-probe", action="store_true")
+    # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.
+    parser.add_argument("--origin", default=os.getenv("ALIVE_ORIGIN", ""))
     return asyncio.run(run(parser.parse_args()))
 
 

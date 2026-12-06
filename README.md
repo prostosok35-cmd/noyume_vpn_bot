@@ -309,6 +309,41 @@ curl -s -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 - обычных серверов ровно столько, сколько нужно как запас: ≈25% от живых «белых»,
   но не меньше 8 и не больше 30.
 
+## Проверка прямо с телефона (Termux)
+
+Главная проблема бесплатных конфигов: чекер в GitHub Actions стоит за границей,
+поэтому сервер, который там «жив», ваш оператор может не пропускать. Лечится
+проверкой с той же SIM, что и Happ: телефон в Termux запускает тот же
+`scripts/check_alive.py`, поднимает на каждый конфиг `sing-box`, идёт через него
+HTTP-запросом и публикует в подписку только то, что реально прошло через вашу сеть.
+
+Установка в Termux (F-Droid-версия, не из Play Store):
+
+```bash
+pkg update && pkg install -y python sing-box git
+pip install aiohttp
+git clone https://github.com/prostosok35-cmd/noyume_vpn_bot ~/noyume_vpn_bot
+export ALIVE_TOKEN=...   # тот же токен, что Sites → Secrets → ALIVE_TOKEN
+```
+
+Запуск (один прогон ~5–10 минут):
+
+```bash
+termux-wake-lock
+bash ~/noyume_vpn_bot/scripts/termux_check.sh
+```
+
+Постоянный режим — раз в 30 минут: `... --loop`. Параметры прогона настроены под
+телефон (6 параллельных проверок вместо 20). Пул, который прислал телефон,
+помечается `origin=phone`: пока он моложе 3 часов, воркер не запускает проверку в
+Actions и зарубежные результаты его не перетирают. Если телефон замолчал дольше,
+Actions снова берёт обновление на себя, чтобы подписка не застыла.
+
+Проверить, что пул принят: `curl -s <ALIVE_URL> -H "x-alive-token: $ALIVE_TOKEN"` —
+в ответе будут `white`, `regular` и `updated_at`.
+
+## Переезд на vpn.noyume.ru
+
 Для переезда на `vpn.noyume.ru` нужен доступ к Cloudflare с правом записи
 (DNS + Workers): сейчас подключение возвращает `9106 Authentication failed`,
 поэтому создание DNS-записи и деплой Worker в аккаунт не проходят.
