@@ -15,14 +15,15 @@ def _urls(value: str) -> list[str]:
 
 
 DEFAULT_SOURCES = [
-    # igareck/vpn-configs-for-russia — автотест раз в 2-4 часа, 10 форматов
+    # igareck/vpn-configs-for-russia — автотест раз в 2-4 часа, 10 форматов.
+    # Берём только списки под белые списки РФ.
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
     "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
-    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
-    # крупные агрегаторы
-    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
-    "https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix",
-    "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+    # независимые сборники белых списков
+    "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+    "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
 ]
 
 

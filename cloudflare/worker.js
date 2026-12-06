@@ -12,14 +12,18 @@ const PROFILE_TITLE = "Noyume VPN";
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 60;
+const PREFERRED_443 = 45;
 
+// Только источники под белые списки РФ (обход белых/чёрных списков РКН).
+// Порядок важен: сначала проверенные и SNI-совместимые, потом общие «белые» сборники.
+const IGARECK = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/";
 const SOURCES = [
-  "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
-  "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
-  "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
-  "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
-  "https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix",
-  "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+  IGARECK + "WHITE-SNI-RU-all.txt",
+  IGARECK + "WHITE-CIDR-RU-checked.txt",
+  IGARECK + "Vless-Reality-White-Lists-Rus-Mobile.txt",
+  "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
+  IGARECK + "WHITE-CIDR-RU-all.txt",
+  "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
 ];
 
 const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
@@ -351,7 +355,18 @@ function relabel(items) {
   return items;
 }
 
-/** Один общий список для всех: без повторов host:port. */
+const UDP_SCHEMES = new Set(["hysteria2", "hy2", "tuic"]);
+
+/**
+ * Мобильные операторы РФ обычно не трогают 443 и гораздо охотнее режут
+ * нестандартные порты и UDP. Поэтому в начало списка идут TCP-конфиги на 443.
+ */
+function mobileScore(item) {
+  const udp = UDP_SCHEMES.has(item.scheme) ? 1 : 0;
+  return (item.port === 443 ? 0 : 2) + udp;
+}
+
+/** Один общий список для всех: без повторов host:port, сначала самые совместимые. */
 async function collect() {
   const seen = new Set();
   const items = [];
@@ -365,15 +380,19 @@ async function collect() {
       if (seen.has(key)) continue;
       seen.add(key);
       items.push(item);
-      if (items.length >= MAX_SERVERS) return relabel(items);
     }
   }
-  return relabel(items);
+
+  items.sort((a, b) => mobileScore(a) - mobileScore(b));
+  // Большинство — 443, но оставляем запас на других портах, если 443 зарежут.
+  const preferred = items.filter((item) => item.port === 443).slice(0, PREFERRED_443);
+  const rest = items.filter((item) => item.port !== 443).slice(0, MAX_SERVERS - preferred.length);
+  return relabel(preferred.concat(rest));
 }
 
 async function servers(base) {
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  const key = new Request(base + "/__cache/servers-v2");
+  const key = new Request(base + "/__cache/servers-whitelist-v4");
   if (cache) {
     try {
       const hit = await cache.match(key);
@@ -403,6 +422,10 @@ function buildSubscription(items) {
   const lines = [
     "#profile-title: " + PROFILE_TITLE,
     "#profile-update-interval: " + Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60)),
+    // Happ: сортировать серверы по задержке (недоступные — в конец).
+    "#subscriptions-sort-type: ping",
+    // Happ: замерять задержку при открытии подписки, чтобы «авто» брал быстрейший.
+    "#subscription-ping-onopen-enabled: 1",
   ];
   for (const item of items) lines.push(item.uri);
   return lines.join("\n") + "\n";
@@ -496,6 +519,8 @@ export default {
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
           "Profile-Update-Interval": String(Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60))),
+          "Subscriptions-Sort-Type": "ping",
+          "Subscription-Ping-Onopen-Enabled": "1",
           "Cache-Control": "no-store",
           ...CORS,
         },

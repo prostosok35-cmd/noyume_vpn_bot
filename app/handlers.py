@@ -89,11 +89,9 @@ async def start(message: Message, db: DB, settings: Settings) -> None:
                 )
             ]
         )
-    rows.append([InlineKeyboardButton(text="🌐 Открыть ссылку подписки", url=url)])
     rows.append([InlineKeyboardButton(text="🔄 Статус", callback_data="status")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer(text, reply_markup=keyboard)
-    await message.answer_photo(_qr(url), caption="QR на подписку — сканируйте из приложения")
 
 
 @router.message(Command("status"))
