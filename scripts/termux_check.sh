@@ -48,8 +48,28 @@ if [ -d "$REPO_DIR/.git" ]; then
   git -C "$REPO_DIR" pull --ff-only || echo "git pull не удался — проверяю тем, что есть"
 fi
 
+# Включённый VPN ломает саму суть проверки: трафик уходит через зарубежный
+# выход, и «живыми» оказываются серверы, которые ваш оператор не пропускает.
+# Один такой прогон уже попал в пул, поэтому проверяем интерфейсы.
+vpn_interface() {
+  local p n
+  for p in /sys/class/net/*; do
+    n="${p##*/}"
+    case "$n" in
+      tun*|tap*|wg*|tailscale*|ipsec*|xfrm*) echo "$n"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
 run_once() {
   echo "=== $(date '+%Y-%m-%d %H:%M:%S') проверка с телефона ==="
+  if vpn_if="$(vpn_interface)" && [ "${ALLOW_VPN:-0}" != "1" ]; then
+    echo "!! на телефоне включён VPN ($vpn_if): проверка пошла бы через него," >&2
+    echo "   а не через сеть оператора. Выключите VPN и повторите запуск." >&2
+    echo "   Проверить через VPN намеренно: ALLOW_VPN=1 bash $0" >&2
+    return 1
+  fi
   # Меньше параллельных проверок, чем на сервере: телефон не выдержит 20 sing-box.
   python "$REPO_DIR/scripts/check_alive.py" \
     --singbox "$(command -v sing-box)" \
