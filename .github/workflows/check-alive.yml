@@ -62,4 +62,4 @@ jobs:
           /opt/sing-box/sing-box version
 
       - name: Проверить и опубликовать
-        run: python scripts/check_alive.py --foreign-only --limit-regular 60 --budget-minutes 15
+        run: python scripts/check_alive.py --foreign-only --limit-regular 100 --max-checks-regular 200 --budget-minutes 15

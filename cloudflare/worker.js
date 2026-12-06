@@ -2135,6 +2135,14 @@ export default {
       if (origin !== "phone") {
         white = white.filter((uri) => !isRussianUri(uri));
         regular = regular.filter((uri) => !isRussianUri(uri));
+        // Серверы с иконкой страны — вперёд: в Happ такие видно сразу,
+        // а безымянные остаются запасом, когда с серверами туго.
+        const rank = (uri) => {
+          const item = endpointOf(uri);
+          return item && flagOf(item) ? 0 : 1;
+        };
+        white.sort((a, b) => rank(a) - rank(b));
+        regular.sort((a, b) => rank(a) - rank(b));
       }
       if (!white.length && !regular.length) return json({ error: "empty" }, 400);
       // Пул с телефона (Termux) лежит отдельно от пула Actions: они не
