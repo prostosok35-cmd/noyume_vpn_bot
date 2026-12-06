@@ -12,18 +12,27 @@ const PROFILE_TITLE = "Noyume VPN";
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 60;
-const PREFERRED_443 = 45;
+// 80% — белые списки, 20% — обычные публичные серверы (как запас, они чаще блокируются).
+const WHITE_SHARE = 0.8;
+// Внутри группы большинство ставим на 443: мобильные операторы режут его реже.
+const PORT443_SHARE = 0.75;
 
-// Только источники под белые списки РФ (обход белых/чёрных списков РКН).
+// Источники под белые списки РФ (обход белых/чёрных списков РКН).
 // Порядок важен: сначала проверенные и SNI-совместимые, потом общие «белые» сборники.
 const IGARECK = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/";
-const SOURCES = [
+const WHITELIST_SOURCES = [
   IGARECK + "WHITE-SNI-RU-all.txt",
   IGARECK + "WHITE-CIDR-RU-checked.txt",
   IGARECK + "Vless-Reality-White-Lists-Rus-Mobile.txt",
   "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
   IGARECK + "WHITE-CIDR-RU-all.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
+];
+
+// Обычные публичные сборники — только для группы «обычные серверы».
+const REGULAR_SOURCES = [
+  "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+  "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
 ];
 
 const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
@@ -338,6 +347,16 @@ async function fetchSource(url) {
   }
 }
 
+/** Короткий отпечаток конфига: Happ видит новый сервер, когда меняются его параметры. */
+function shortHash(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(4, "0").slice(0, 4);
+}
+
 /** Делает подписи уникальными: при совпадении имени добавляет адрес. */
 function relabel(items) {
   const repeated = new Map();
@@ -345,14 +364,28 @@ function relabel(items) {
   const used = new Set();
   for (const item of items) {
     const endpoint = item.host + ":" + item.port;
-    let name = repeated.get(item.name) > 1 ? item.name + " · " + endpoint : item.name;
+    const hash = shortHash(item.uri);
+    let base = repeated.get(item.name) > 1 ? item.name + " · " + endpoint : item.name;
+    let name = base + " · " + hash;
     let suffix = 2;
-    while (used.has(name)) name = item.name + " · " + endpoint + " (" + suffix++ + ")";
+    while (used.has(name)) name = base + " · " + hash + " (" + suffix++ + ")";
     used.add(name);
     item.name = name;
     item.uri = item.uri.split("#")[0] + "#" + encodeURIComponent(name);
   }
   return items;
+}
+
+/**
+ * Фейковый «сервер»-разделитель: в Happ выглядит как заголовок группы.
+ * Подключиться к нему нельзя (127.0.0.1:1) — он нужен только для навигации.
+ */
+function separator(label) {
+  return (
+    "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1" +
+    "?encryption=none&security=none&type=tcp#" +
+    encodeURIComponent(label)
+  );
 }
 
 const UDP_SCHEMES = new Set(["hysteria2", "hy2", "tuic"]);
@@ -366,11 +399,10 @@ function mobileScore(item) {
   return (item.port === 443 ? 0 : 2) + udp;
 }
 
-/** Один общий список для всех: без повторов host:port, сначала самые совместимые. */
-async function collect() {
-  const seen = new Set();
+/** Собирает и сортирует одну группу источников, отбрасывая повторы host:port. */
+async function collectGroup(sources, seen) {
   const items = [];
-  const lists = await Promise.all(SOURCES.map(fetchSource));
+  const lists = await Promise.all(sources.map(fetchSource));
 
   for (const list of lists) {
     for (const uri of list) {
@@ -384,15 +416,34 @@ async function collect() {
   }
 
   items.sort((a, b) => mobileScore(a) - mobileScore(b));
-  // Большинство — 443, но оставляем запас на других портах, если 443 зарежут.
-  const preferred = items.filter((item) => item.port === 443).slice(0, PREFERRED_443);
-  const rest = items.filter((item) => item.port !== 443).slice(0, MAX_SERVERS - preferred.length);
-  return relabel(preferred.concat(rest));
+  return items;
+}
+
+/** Берёт count серверов, отдавая предпочтение порту 443, но оставляя запас. */
+function pick(items, count) {
+  const on443 = items.filter((item) => item.port === 443);
+  const other = items.filter((item) => item.port !== 443);
+  const head = on443.slice(0, Math.min(Math.ceil(count * PORT443_SHARE), count));
+  return head.concat(other.slice(0, count - head.length));
+}
+
+/** Один общий список для всех: 80% белые + 20% обычные, без повторов host:port. */
+async function collect() {
+  const seen = new Set();
+  const whiteCount = Math.round(MAX_SERVERS * WHITE_SHARE);
+  const regularCount = MAX_SERVERS - whiteCount;
+
+  const white = pick(await collectGroup(WHITELIST_SOURCES, seen), whiteCount);
+  for (const item of white) item.group = "white";
+  const regular = pick(await collectGroup(REGULAR_SOURCES, seen), regularCount);
+  for (const item of regular) item.group = "regular";
+
+  return relabel(white.concat(regular));
 }
 
 async function servers(base) {
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  const key = new Request(base + "/__cache/servers-whitelist-v4");
+  const key = new Request(base + "/__cache/servers-whitelist-v5");
   if (cache) {
     try {
       const hit = await cache.match(key);
@@ -418,16 +469,27 @@ async function servers(base) {
   return items;
 }
 
+const GROUP_TITLES = {
+  white: "═══ МОБИЛЬНЫЕ · БЕЛЫЙ СПИСОК ═══",
+  regular: "═══ ОБЫЧНЫЕ СЕРВЕРА ═══",
+};
+
 function buildSubscription(items) {
   const lines = [
     "#profile-title: " + PROFILE_TITLE,
     "#profile-update-interval: " + Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60)),
-    // Happ: сортировать серверы по задержке (недоступные — в конец).
-    "#subscriptions-sort-type: ping",
-    // Happ: замерять задержку при открытии подписки, чтобы «авто» брал быстрейший.
+    // Happ: замерять задержку при открытии подписки.
+    // Сортировку по пингу не включаем — она перемешала бы группы с заголовками.
     "#subscription-ping-onopen-enabled: 1",
   ];
-  for (const item of items) lines.push(item.uri);
+  let group = "";
+  for (const item of items) {
+    if (item.group && item.group !== group) {
+      group = item.group;
+      lines.push(separator(GROUP_TITLES[group] || group));
+    }
+    lines.push(item.uri);
+  }
   return lines.join("\n") + "\n";
 }
 
@@ -519,7 +581,6 @@ export default {
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
           "Profile-Update-Interval": String(Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60))),
-          "Subscriptions-Sort-Type": "ping",
           "Subscription-Ping-Onopen-Enabled": "1",
           "Cache-Control": "no-store",
           ...CORS,
