@@ -8,6 +8,11 @@
  */
 
 const SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
+// Живые конфиги присылает GitHub Actions (scripts/check_alive.py) — приватный канал,
+// ничего не публикуется в открытые файлы. Токен тот же в .github/workflows/check-alive.yml.
+const ALIVE_TOKEN = "q7w2e9r4t1y6u3i8o5p0a2s4";
+// Если Actions молчит дольше этого срока — собираем список из источников, как раньше.
+const ALIVE_TTL_HOURS = 5;
 const PROFILE_TITLE = "Noyume VPN";
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
@@ -445,7 +450,65 @@ async function collect() {
   return relabel(white.concat(regular));
 }
 
-async function servers(base) {
+async function readAlive(env) {
+  if (!env || !env.DB) return null;
+  try {
+    const row = await env.DB.prepare("SELECT data, updated_at, checked FROM alive WHERE id = 1").first();
+    if (!row || !row.data) return null;
+    if (Date.now() - Number(row.updated_at) > ALIVE_TTL_HOURS * 3600 * 1000) return null;
+    const data = JSON.parse(row.data);
+    const items = [];
+    for (const uri of data.white || []) {
+      const item = endpointOf(uri);
+      if (item) {
+        item.group = "white";
+        items.push(item);
+      }
+    }
+    for (const uri of data.regular || []) {
+      const item = endpointOf(uri);
+      if (item) {
+        item.group = "regular";
+        items.push(item);
+      }
+    }
+    if (!items.length) return null;
+    return {
+      items: relabel(items),
+      updated_at: Number(row.updated_at),
+      checked: Number(row.checked) || 0,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function saveAlive(env, data, checked) {
+  if (!env || !env.DB) return false;
+  try {
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS alive (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0)"
+    ).run();
+    await env.DB.prepare(
+      "INSERT INTO alive (id, data, updated_at, checked) VALUES (1, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, checked = excluded.checked"
+    )
+      .bind(JSON.stringify(data), Date.now(), checked)
+      .run();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function servers(base, env) {
+  // Свежий проверенный список важнее сборки «на глаз»: в нём только рабочие серверы.
+  const alive = await readAlive(env);
+  if (alive) return alive.items;
+  return serversFromSources(base);
+}
+
+async function serversFromSources(base) {
   const cache = typeof caches !== "undefined" ? caches.default : null;
   const key = new Request(base + "/__cache/servers-whitelist-v6");
   if (cache) {
@@ -497,8 +560,8 @@ function buildSubscription(items) {
   return lines.join("\n") + "\n";
 }
 
-async function payload(base) {
-  const items = await servers(base);
+async function payload(base, env) {
+  const items = await servers(base, env);
   const url = base + "/sub/" + SUB_TOKEN;
   return {
     title: PROFILE_TITLE,
@@ -535,7 +598,7 @@ function qrImage(base) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
     const base = url.origin;
@@ -549,7 +612,47 @@ export default {
     }
 
     if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });
-    if (path === "/api/subscription") return json(await payload(base));
+    if (path === "/api/subscription") return json(await payload(base, env));
+
+    // Приём проверенного списка из GitHub Actions и его состояние.
+    if (path === "/alive") {
+      if (request.method === "GET") {
+        const alive = await readAlive(env);
+        return json(
+          alive
+            ? {
+                ok: true,
+                servers: alive.items.length,
+                checked: alive.checked,
+                updated_at: new Date(alive.updated_at).toISOString(),
+              }
+            : { ok: false, reason: "нет свежего проверенного списка" }
+        );
+      }
+      if (request.headers.get("x-alive-token") !== ALIVE_TOKEN) return json({ error: "forbidden" }, 403);
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      let data;
+      try {
+        data = await request.json();
+      } catch (e) {
+        return json({ error: "bad json" }, 400);
+      }
+      const clean = (list) =>
+        (Array.isArray(list) ? list : [])
+          .filter(
+            (uri) =>
+              typeof uri === "string" && uri.length > 12 && uri.length < 4096 && uri.indexOf("://") > 0
+          )
+          .slice(0, 300);
+      const white = clean(data.white);
+      const regular = clean(data.regular);
+      if (!white.length && !regular.length) return json({ error: "empty" }, 400);
+      const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0);
+      return json(
+        saved ? { ok: true, white: white.length, regular: regular.length } : { error: "storage unavailable" },
+        saved ? 200 : 503
+      );
+    }
 
     if (path === "/api/qr") {
       try {
@@ -568,7 +671,7 @@ export default {
       if (sub[1] !== SUB_TOKEN) {
         return new Response("unknown subscription", { status: 404, headers: { "Content-Type": "text/plain" } });
       }
-      const items = await servers(base);
+      const items = await servers(base, env);
       if (!items.length) {
         return new Response("# серверы ещё собираются, попробуйте через пару минут\n", {
           status: 503,

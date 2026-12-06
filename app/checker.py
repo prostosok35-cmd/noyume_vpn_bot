@@ -111,12 +111,23 @@ class Checker:
                         last_error = type(exc).__name__
                 return False, None, last_error
             finally:
-                proc.terminate()
+                # Процесс мог завершиться сам (битый конфиг): тогда terminate() бросает
+                # ProcessLookupError, и без этой защиты падал весь цикл проверки.
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=3)
                 except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await proc.wait()
+                    except ProcessLookupError:
+                        pass
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 _ = started
 

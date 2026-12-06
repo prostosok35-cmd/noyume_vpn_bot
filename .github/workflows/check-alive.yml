@@ -1,0 +1,54 @@
+name: Живые конфиги
+
+# Раз в 2 часа: качает источники, реально проверяет конфиги через sing-box
+# и отправляет рабочие на воркер. Подписка в Happ берёт именно этот список,
+# пока он свежий; если Actions замолчит — воркер сам соберёт список из источников.
+#
+# Один запуск ≈ 2-4 минуты, 12 запусков в день ≈ 1000 минут в месяц —
+# помещается в бесплатные 2000 минут приватного репозитория.
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alive-configs
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ALIVE_URL: https://noyume-vpn-90fo5n.freebuff.site/alive
+      # Тот же токен, что ALIVE_TOKEN в cloudflare/worker.js
+      ALIVE_TOKEN: q7w2e9r4t1y6u3i8o5p0a2s4
+      SINGBOX_BIN: /opt/sing-box/sing-box
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Зависимости
+        run: python -m pip install --quiet aiohttp
+
+      - name: sing-box
+        run: |
+          set -euo pipefail
+          VERSION=1.14.7
+          curl -fsSL -o /tmp/sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          mkdir -p /opt/sing-box
+          mv "/tmp/sing-box-${VERSION}-linux-amd64/sing-box" /opt/sing-box/sing-box
+          chmod +x /opt/sing-box/sing-box
+          /opt/sing-box/sing-box version
+
+      - name: Проверить и опубликовать
+        run: python scripts/check_alive.py
