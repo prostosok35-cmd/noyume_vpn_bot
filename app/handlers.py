@@ -6,6 +6,7 @@ import asyncio
 import io
 import logging
 from datetime import datetime
+from html import escape
 
 import segno
 from aiogram import F, Router
@@ -16,18 +17,22 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    WebAppInfo,
 )
 
 from .config import Settings
 from .db import DB
 from .updater import Updater
+from .web import shared_servers
 
 log = logging.getLogger(__name__)
 router = Router()
 
 
 def _subscription_url(settings: Settings, token: str) -> str:
-    return f"{settings.subscription_base}/sub/{token}"
+    # sub_token задан, когда подписку отдаёт внешний сервис (временный Cloudflare):
+    # тогда ключ общий для всех и не зависит от пользователя.
+    return f"{settings.subscription_base}/sub/{settings.sub_token or token}"
 
 
 def _status_line(db: DB) -> str:
@@ -53,9 +58,15 @@ async def start(message: Message, db: DB, settings: Settings) -> None:
     token = db.get_or_create_token(user_id)
     url = _subscription_url(settings, token)
 
+    intro = (
+        "Это единая подписка — ключ одинаковый для всех. "
+        if settings.sub_token
+        else "Это ваша персональная подписка. "
+    )
+
     text = (
         f"🛡 <b>{settings.profile_title}</b>\n\n"
-        "Это ваша персональная подписка. Ссылка <b>не меняется</b>: серверы внутри "
+        f"{intro}Ссылка <b>не меняется</b>: серверы внутри "
         f"обновляются автоматически каждые {settings.update_interval_min} мин.\n\n"
         f"<code>{url}</code>\n\n"
         "<b>Как подключиться</b>\n"
@@ -68,12 +79,19 @@ async def start(message: Message, db: DB, settings: Settings) -> None:
         f"{_status_line(db)}"
     )
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🌐 Открыть ссылку подписки", url=url)],
-            [InlineKeyboardButton(text="🔄 Статус", callback_data="status")],
-        ]
-    )
+    rows = []
+    if settings.subscription_base.startswith("https://"):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📱 Открыть приложение",
+                    web_app=WebAppInfo(url=f"{settings.subscription_base}/app"),
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="🌐 Открыть ссылку подписки", url=url)])
+    rows.append([InlineKeyboardButton(text="🔄 Статус", callback_data="status")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer(text, reply_markup=keyboard)
     await message.answer_photo(_qr(url), caption="QR на подписку — сканируйте из приложения")
 
@@ -88,6 +106,25 @@ async def status(message: Message, db: DB, settings: Settings) -> None:
 async def qr(message: Message, db: DB, settings: Settings) -> None:
     token = db.get_or_create_token(message.from_user.id if message.from_user else 0)
     await message.answer_photo(_qr(_subscription_url(settings, token)), caption="QR на подписку")
+
+
+@router.message(Command("best"))
+async def best(message: Message, db: DB, settings: Settings) -> None:
+    servers = shared_servers(db, settings)
+    if not servers:
+        await message.answer("Проверенных серверов пока нет — идёт первый обход.")
+        return
+
+    top = servers[0]
+    latency = f"{top['latency_ms']} мс" if top["latency_ms"] is not None else "только что"
+    await message.answer(
+        "⚡ <b>Лучший сервер сейчас</b>\n"
+        f"{escape(str(top['name']))}\n"
+        f"{str(top['scheme']).upper()} · {top['host']}:{top['port']} · {latency}\n\n"
+        f"<code>{escape(str(top['uri']))}</code>\n\n"
+        "Это отдельный сервер. В подписке он всегда идёт первым — Happ и Incy в режиме "
+        "«АВТО» сами выбирают его по наименьшей задержке."
+    )
 
 
 @router.message(Command("refresh"))

@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#080c24">
+<title>Noyume VPN</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    --ink:#eef0ff;
+    --muted:#9aa3d0;
+    --line:rgba(167,139,250,.22);
+    --accent:#8b7bff;
+    --accent-2:#c084fc;
+    --ok:#4ade80;
+    --warn:#fbbf24;
+    --bad:#f87171;
+    --radius:22px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Inter,sans-serif;
+    color:var(--ink);
+    background:
+      radial-gradient(900px 520px at 12% -8%, rgba(99,102,241,.50), transparent 62%),
+      radial-gradient(760px 460px at 96% 4%, rgba(168,85,247,.38), transparent 60%),
+      radial-gradient(900px 620px at 50% 108%, rgba(56,189,248,.16), transparent 62%),
+      linear-gradient(165deg,#040614 0%,#0a0f2e 38%,#170f45 72%,#26105c 100%);
+    min-height:100vh;
+    -webkit-font-smoothing:antialiased;
+  }
+  body::before{
+    content:"";
+    position:fixed;inset:-20%;
+    background:radial-gradient(420px 320px at 20% 30%, rgba(139,123,255,.20), transparent 60%),
+               radial-gradient(380px 300px at 82% 62%, rgba(192,132,252,.16), transparent 60%);
+    filter:blur(20px);
+    animation:drift 22s ease-in-out infinite alternate;
+    pointer-events:none;
+  }
+  @keyframes drift{from{transform:translate3d(-2%,-1%,0) scale(1)}to{transform:translate3d(3%,2%,0) scale(1.06)}}
+  @media (prefers-reduced-motion: reduce){body::before{animation:none}}
+  main{position:relative;width:100%;max-width:460px;margin:0 auto;padding:20px 16px 34px;z-index:1}
+
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.2px;font-size:17px}
+  .logo{width:34px;height:34px;border-radius:12px;background:linear-gradient(140deg,#6d5efc,#b06bff 55%,#38bdf8);
+        box-shadow:0 8px 22px rgba(109,94,252,.45);display:grid;place-items:center;font-size:16px}
+  .pill{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;
+        background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:12px;color:var(--muted)}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(74,222,128,.15)}
+  .dot.bad{background:var(--bad);box-shadow:0 0 0 4px rgba(248,113,113,.15)}
+
+  .card{
+    background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.028));
+    border:1px solid var(--line);
+    border-radius:var(--radius);
+    backdrop-filter:blur(16px);
+    -webkit-backdrop-filter:blur(16px);
+    box-shadow:0 18px 44px rgba(4,6,20,.55);
+    padding:18px;
+  }
+  .label{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+  .key{display:flex;align-items:center;gap:10px}
+  .key-text{
+    flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
+    color:#d7dcff;background:rgba(4,6,20,.45);border:1px solid rgba(167,139,250,.18);
+    border-radius:14px;padding:12px 13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .icon-btn{flex:none;width:42px;height:42px;border-radius:14px;border:1px solid var(--line);
+    background:rgba(255,255,255,.06);color:var(--ink);font-size:17px;cursor:pointer;display:grid;place-items:center;
+    transition:transform .12s ease, background .12s ease}
+  .icon-btn:active{transform:scale(.94);background:rgba(255,255,255,.12)}
+  .hint{margin-top:10px;font-size:12px;color:var(--muted);line-height:1.5}
+
+  .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+  .btn{display:flex;align-items:center;justify-content:center;gap:8px;height:50px;border-radius:16px;
+    font-size:14.5px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid transparent;
+    transition:transform .12s ease, filter .12s ease;color:#fff}
+  .btn:active{transform:scale(.975)}
+  .btn.primary{background:linear-gradient(135deg,#6d5efc,#a855f7);box-shadow:0 12px 28px rgba(109,94,252,.38)}
+  .btn.ghost{background:rgba(255,255,255,.055);border-color:var(--line);color:var(--ink)}
+
+  .qr{margin-top:12px;display:none;text-align:center}
+  .qr.open{display:block}
+  .qr img{width:100%;max-width:240px;border-radius:18px;background:#fff;padding:10px}
+
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+  .stat{padding:14px 12px;border-radius:18px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
+  .stat b{display:block;font-size:20px;font-weight:700;letter-spacing:.2px}
+  .stat span{font-size:11px;color:var(--muted)}
+
+  .section-head{display:flex;align-items:baseline;justify-content:space-between;margin:22px 4px 10px}
+  .section-head h2{margin:0;font-size:14px;font-weight:650;letter-spacing:.2px}
+  .section-head button{background:none;border:none;color:var(--accent);font-size:12.5px;cursor:pointer;padding:4px}
+
+  .servers{display:flex;flex-direction:column;gap:8px}
+  .srv{display:flex;align-items:center;gap:12px;padding:13px 14px;border-radius:16px;
+    background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));
+    border:1px solid rgba(167,139,250,.14)}
+  .srv-main{flex:1;min-width:0}
+  .srv-name{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .srv-host{font-size:11.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ping{flex:none;font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(74,222,128,.12);color:#86efac}
+  .srv.top{border-color:rgba(139,123,255,.45);box-shadow:0 0 0 1px rgba(139,123,255,.12) inset}
+  .best{display:inline-block;font-size:10px;font-weight:700;letter-spacing:.06em;padding:3px 7px;border-radius:999px;
+    margin-right:7px;color:#0a0f2e;background:linear-gradient(135deg,#fbbf24,#f59e0b);vertical-align:1px}
+  .ping.mid{background:rgba(251,191,36,.13);color:#fcd34d}
+  .ping.slow{background:rgba(248,113,113,.13);color:#fca5a5}
+
+  .empty{padding:26px 18px;text-align:center;color:var(--muted);font-size:13px;line-height:1.6;
+    border:1px dashed rgba(167,139,250,.28);border-radius:18px}
+  footer{margin-top:24px;text-align:center;font-size:11.5px;color:var(--muted);line-height:1.6}
+
+  .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);opacity:0;
+    background:rgba(12,16,44,.94);border:1px solid var(--line);color:var(--ink);
+    padding:11px 18px;border-radius:999px;font-size:13px;transition:.22s ease;pointer-events:none;z-index:9}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+
+  .skeleton{height:54px;border-radius:16px;background:linear-gradient(90deg,rgba(255,255,255,.04),rgba(255,255,255,.1),rgba(255,255,255,.04));
+    background-size:220% 100%;animation:shimmer 1.4s infinite}
+  @keyframes shimmer{from{background-position:120% 0}to{background-position:-120% 0}}
+  .badge{display:inline-block;margin-left:8px;font-size:10px;padding:3px 8px;border-radius:999px;
+    background:rgba(251,191,36,.14);color:#fcd34d;border:1px solid rgba(251,191,36,.25);vertical-align:middle}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand"><div class="logo">🛡</div><div>Noyume VPN<span id="demoBadge" class="badge" hidden>превью</span></div></div>
+    <div class="pill"><span class="dot" id="statusDot"></span><span id="statusText">загрузка…</span></div>
+  </header>
+
+  <section class="card">
+    <div class="label">Ваш ключ подписки</div>
+    <div class="key">
+      <div class="key-text" id="subUrl">…</div>
+      <button class="icon-btn" id="copyBtn" title="Скопировать">⧉</button>
+      <button class="icon-btn" id="qrBtn" title="QR-код">▦</button>
+    </div>
+    <div class="actions">
+      <a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
+      <a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
+    </div>
+    <div class="hint">Ключ не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
+    <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
+  </section>
+
+  <section class="stats">
+    <div class="stat"><b id="statServers">—</b><span>серверов</span></div>
+    <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
+    <div class="stat"><b id="statChecked">—</b><span>проверено</span></div>
+  </section>
+
+  <div class="section-head">
+    <h2>Доступные серверы</h2>
+    <button id="refreshBtn">Обновить</button>
+  </div>
+  <div class="servers" id="servers">
+    <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+  </div>
+
+  <footer id="footer">Подписка обновляется автоматически</footer>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor('#080c24'); tg.setBackgroundColor && tg.setBackgroundColor('#080c24'); } catch (e) {} }
+
+  const initData = tg ? tg.initData || '' : '';
+  const headers = initData ? { 'X-Telegram-Init-Data': initData } : {};
+  let data = null;
+
+  const $ = (id) => document.getElementById(id);
+  const toast = (text) => {
+    const t = $('toast'); t.textContent = text; t.classList.add('show');
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 1800);
+  };
+  const haptic = (type) => { try { tg && tg.HapticFeedback && tg.HapticFeedback.impactOccurred(type); } catch (e) {} };
+
+  function pingClass(ms) { return ms == null ? '' : ms < 180 ? '' : ms < 450 ? 'mid' : 'slow'; }
+
+  function render() {
+    if (!data) return;
+    $('subUrl').textContent = data.subscription_url;
+    $('happBtn').href = data.happ;
+    $('incyBtn').href = data.incy;
+    if (data.demo) $('demoBadge').hidden = false;
+
+    const servers = data.servers || [];
+    $('statServers').textContent = servers.length;
+    $('statChecked').textContent = data.stats.checked || 0;
+    const avg = servers.length ? Math.round(servers.reduce((s, x) => s + (x.latency || 0), 0) / servers.length) : null;
+    $('statPing').textContent = avg == null ? '—' : avg + ' мс';
+
+    $('statusText').textContent = servers.length
+      ? servers.length + (data.mode === 'cloudflare' ? ' серверов' : ' онлайн')
+      : 'нет серверов';
+    $('statusDot').classList.toggle('bad', !servers.length);
+
+    const box = $('servers');
+    if (!servers.length) {
+      box.innerHTML = '<div class="empty">Серверы ещё проверяются.<br>Загляните через пару минут — список появится сам.</div>';
+    } else {
+      box.innerHTML = '';
+      servers.forEach((s) => {
+        const row = document.createElement('div'); row.className = 'srv' + (s.best ? ' top' : '');
+        const main = document.createElement('div'); main.className = 'srv-main';
+        const name = document.createElement('div'); name.className = 'srv-name';
+        if (s.best) { const badge = document.createElement('span'); badge.className = 'best'; badge.textContent = 'ЛУЧШИЙ'; name.append(badge); }
+        name.append(document.createTextNode(s.name));
+        const host = document.createElement('div'); host.className = 'srv-host';
+        host.textContent = s.scheme.toUpperCase() + ' · ' + s.host + ':' + s.port;
+        main.append(name, host);
+        const ping = document.createElement('div');
+        ping.className = 'ping ' + pingClass(s.latency);
+        ping.textContent = s.latency == null ? '—' : s.latency + ' мс';
+        row.append(main, ping);
+        box.append(row);
+      });
+    }
+
+    const t = data.stats.updated_at ? new Date(data.stats.updated_at) : null;
+    const when = t ? t.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : 'ещё не было';
+    $('footer').textContent = data.mode === 'cloudflare'
+      ? 'Временный режим Cloudflare · без проверки пинга · обновление каждые ' + data.interval_min + ' мин'
+      : 'Последняя проверка: ' + when + ' · автообновление каждые ' + data.interval_min + ' мин';
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('/api/subscription', { headers, cache: 'no-store' });
+      if (!res.ok) throw new Error('сервис вернул ' + res.status);
+      data = await res.json();
+      render();
+    } catch (err) {
+      $('statusText').textContent = 'ошибка';
+      $('statusDot').classList.add('bad');
+      $('servers').innerHTML = '<div class="empty">Не удалось загрузить данные.<br>' + String(err.message || err) + '</div>';
+    }
+  }
+
+  $('copyBtn').addEventListener('click', async () => {
+    if (!data) return;
+    try {
+      await navigator.clipboard.writeText(data.subscription_url);
+      toast('Ключ скопирован');
+    } catch (e) {
+      const input = document.createElement('textarea');
+      input.value = data.subscription_url; document.body.append(input);
+      input.select(); document.execCommand('copy'); input.remove();
+      toast('Ключ скопирован');
+    }
+    haptic('light');
+  });
+
+  $('qrBtn').addEventListener('click', async () => {
+    const wrap = $('qrWrap');
+    if (wrap.classList.contains('open')) { wrap.classList.remove('open'); return; }
+    try {
+      const res = await fetch('/api/qr', { headers, cache: 'no-store' });
+      if (!res.ok) throw new Error('QR недоступен');
+      const blob = await res.blob();
+      $('qrImage').src = URL.createObjectURL(blob);
+      wrap.classList.add('open');
+      haptic('light');
+    } catch (e) { toast('QR недоступен'); }
+  });
+
+  $('refreshBtn').addEventListener('click', () => { haptic('light'); load(); toast('Обновлено'); });
+  ['happBtn', 'incyBtn'].forEach((id) => $(id).addEventListener('click', () => haptic('medium')));
+
+  load();
+  setInterval(load, 60000);
+})();
+</script>
+</body>
+</html>

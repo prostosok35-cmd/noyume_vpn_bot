@@ -165,19 +165,38 @@ class DB:
             )
             self._conn.commit()
 
-    def alive_uris(self, limit: int, max_age_sec: int) -> list[str]:
+    def alive_servers(self, limit: int, max_age_sec: int) -> list[dict[str, Any]]:
+        """Живые серверы без дублей: одна запись на пару host:port.
+
+        Из нескольких рабочих конфигураций одного сервера остаётся самая быстрая,
+        чтобы в подписке и в приложении не было повторов.
+        """
         threshold = int(time.time()) - max_age_sec
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT uri FROM servers
+                SELECT uri, scheme, host, port, latency_ms, last_ok FROM servers
                 WHERE ok = 1 AND last_ok >= ?
                 ORDER BY latency_ms ASC
                 LIMIT ?
                 """,
-                (threshold, limit),
+                (threshold, max(limit * 8, 200)),
             ).fetchall()
-        return [row["uri"] for row in rows]
+
+        unique: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+        for row in rows:
+            endpoint = (row["host"], int(row["port"]))
+            if endpoint in seen:
+                continue
+            seen.add(endpoint)
+            unique.append(dict(row))
+            if len(unique) >= limit:
+                break
+        return unique
+
+    def alive_uris(self, limit: int, max_age_sec: int) -> list[str]:
+        return [row["uri"] for row in self.alive_servers(limit, max_age_sec)]
 
     def stats(self) -> dict[str, int]:
         threshold = int(time.time()) - 6 * 3600

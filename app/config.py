@@ -34,6 +34,10 @@ class Settings:
     # Публичный адрес, по которому клиент скачивает подписку (https://vpn.example.com)
     public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "").rstrip("/"))
 
+    # Постоянный ключ подписки, если её отдаёт внешний сервис (временный Cloudflare).
+    # Пусто — значит каждому пользователю свой токен из базы.
+    sub_token: str = field(default_factory=lambda: os.getenv("SUB_TOKEN", "").strip())
+
     host: str = field(default_factory=lambda: os.getenv("HTTP_HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: int(os.getenv("HTTP_PORT", "8080")))
 
@@ -41,6 +45,9 @@ class Settings:
     singbox_bin: str = field(default_factory=lambda: os.getenv("SINGBOX_BIN", "sing-box"))
 
     profile_title: str = field(default_factory=lambda: os.getenv("PROFILE_TITLE", "Noyume VPN"))
+
+    # Открывать мини-приложение без Telegram (только для локального превью)
+    webapp_demo: bool = field(default_factory=lambda: os.getenv("WEBAPP_DEMO", "0") in ("1", "true", "yes"))
 
     update_interval_min: int = field(default_factory=lambda: int(os.getenv("UPDATE_INTERVAL_MIN", "60")))
     check_concurrency: int = field(default_factory=lambda: int(os.getenv("CHECK_CONCURRENCY", "10")))
@@ -54,6 +61,9 @@ class Settings:
     sources: list[str] = field(
         default_factory=lambda: _urls(os.getenv("SOURCES", "")) or list(DEFAULT_SOURCES)
     )
+
+    # 0 — запустить только HTTP-часть (подписка + мини-приложение), без polling бота
+    run_bot: bool = field(default_factory=lambda: os.getenv("RUN_BOT", "1") in ("1", "true", "yes"))
 
     @property
     def subscription_base(self) -> str:

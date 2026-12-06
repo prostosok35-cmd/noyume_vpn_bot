@@ -1,6 +1,7 @@
 .env
 data/
 bin/
+logs/
 __pycache__/
 *.pyc
 .venv/

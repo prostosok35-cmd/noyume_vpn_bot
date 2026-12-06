@@ -53,7 +53,11 @@ async def main() -> None:
 
     updater_task = asyncio.create_task(updater.run_forever())
     try:
-        await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+        if settings.run_bot:
+            await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+        else:
+            log.info("RUN_BOT=0: работаю только как HTTP-сервис, polling отключён")
+            await asyncio.Event().wait()
     finally:
         updater_task.cancel()
         await checker.close()

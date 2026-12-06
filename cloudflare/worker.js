@@ -1,0 +1,507 @@
+/**
+ * Noyume VPN — временный Cloudflare Worker (пока нет VPS).
+ *
+ * Отдаёт mini app, постоянный ключ подписки и QR на vpn.noyume.ru.
+ * Серверы берутся из тех же публичных репозиториев, что и Python-сервис,
+ * но без проверки реальным трафиком: sing-box на Workers не запустить.
+ * Когда появится VPS — DNS/подписка просто переедет на Python-сервис.
+ */
+
+const SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
+const PROFILE_TITLE = "Noyume VPN";
+const UPDATE_INTERVAL_MIN = 30;
+const CACHE_TTL_SEC = 900;
+const MAX_SERVERS = 60;
+
+const SOURCES = [
+  "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt",
+  "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+  "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+  "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+  "https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix",
+  "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+];
+
+const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
+
+const CORS = { "Access-Control-Allow-Origin": "*" };
+
+const HTML = `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#080c24">
+<title>Noyume VPN</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--ink:#eef0ff;--muted:#9aa3d0;--line:rgba(167,139,250,.22);--accent:#8b7bff;--radius:22px}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Inter,sans-serif;color:var(--ink);
+background:radial-gradient(900px 520px at 12% -8%,rgba(99,102,241,.5),transparent 62%),
+radial-gradient(760px 460px at 96% 4%,rgba(168,85,247,.38),transparent 60%),
+radial-gradient(900px 620px at 50% 108%,rgba(56,189,248,.16),transparent 62%),
+linear-gradient(165deg,#040614 0%,#0a0f2e 38%,#170f45 72%,#26105c 100%);
+min-height:100vh;-webkit-font-smoothing:antialiased}
+main{position:relative;width:100%;max-width:460px;margin:0 auto;padding:20px 16px 34px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+.logo{width:34px;height:34px;border-radius:12px;background:linear-gradient(140deg,#6d5efc,#b06bff 55%,#38bdf8);
+box-shadow:0 8px 22px rgba(109,94,252,.45);display:grid;place-items:center;font-size:16px}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;
+background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:12px;color:var(--muted)}
+.dot{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 0 4px rgba(74,222,128,.15)}
+.dot.bad{background:#f87171;box-shadow:0 0 0 4px rgba(248,113,113,.15)}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.028));
+border:1px solid var(--line);border-radius:var(--radius);backdrop-filter:blur(16px);
+box-shadow:0 18px 44px rgba(4,6,20,.55);padding:18px}
+.label{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+.key{display:flex;align-items:center;gap:10px}
+.key-text{flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
+color:#d7dcff;background:rgba(4,6,20,.45);border:1px solid rgba(167,139,250,.18);border-radius:14px;
+padding:12px 13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.icon-btn{flex:none;width:42px;height:42px;border-radius:14px;border:1px solid var(--line);
+background:rgba(255,255,255,.06);color:var(--ink);font-size:17px;cursor:pointer;display:grid;place-items:center}
+.icon-btn:active{background:rgba(255,255,255,.12)}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.btn{display:flex;align-items:center;justify-content:center;height:50px;border-radius:16px;font-size:14.5px;
+font-weight:600;text-decoration:none;color:#fff;border:1px solid transparent}
+.btn.primary{background:linear-gradient(135deg,#6d5efc,#a855f7);box-shadow:0 12px 28px rgba(109,94,252,.38)}
+.btn.ghost{background:rgba(255,255,255,.055);border-color:var(--line)}
+.hint{margin-top:10px;font-size:12px;color:var(--muted);line-height:1.5}
+.qr{margin-top:12px;display:none;text-align:center}
+.qr.open{display:block}
+.qr img{width:100%;max-width:240px;border-radius:18px;background:#fff;padding:10px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+.stat{padding:14px 12px;border-radius:18px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
+.stat b{display:block;font-size:20px;font-weight:700}
+.stat span{font-size:11px;color:var(--muted)}
+.section-head{display:flex;align-items:baseline;justify-content:space-between;margin:22px 4px 10px}
+.section-head h2{margin:0;font-size:14px;font-weight:650}
+.section-head button{background:none;border:none;color:var(--accent);font-size:12.5px;padding:4px;cursor:pointer}
+.servers{display:flex;flex-direction:column;gap:8px}
+.srv{display:flex;align-items:center;gap:12px;padding:13px 14px;border-radius:16px;
+background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid rgba(167,139,250,.14)}
+.srv-main{flex:1;min-width:0}
+.srv-name{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srv-host{font-size:11.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.best{display:inline-block;font-size:10px;font-weight:700;padding:3px 7px;border-radius:999px;margin-right:7px;
+color:#0a0f2e;background:linear-gradient(135deg,#fbbf24,#f59e0b)}
+.empty{padding:26px 18px;text-align:center;color:var(--muted);font-size:13px;line-height:1.6;
+border:1px dashed rgba(167,139,250,.28);border-radius:18px}
+footer{margin-top:24px;text-align:center;font-size:11.5px;color:var(--muted);line-height:1.6}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);opacity:0;background:rgba(12,16,44,.94);
+border:1px solid var(--line);color:var(--ink);padding:11px 18px;border-radius:999px;font-size:13px;
+transition:.22s ease;pointer-events:none;z-index:9}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.skeleton{height:54px;border-radius:16px;background:linear-gradient(90deg,rgba(255,255,255,.04),rgba(255,255,255,.1),rgba(255,255,255,.04));background-size:220% 100%;animation:sh 1.4s infinite}
+@keyframes sh{from{background-position:120% 0}to{background-position:-120% 0}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand"><div class="logo">🛡</div><div>Noyume VPN</div></div>
+<div class="pill"><span class="dot" id="statusDot"></span><span id="statusText">загрузка…</span></div>
+</header>
+<section class="card">
+<div class="label">Ваш ключ подписки</div>
+<div class="key">
+<div class="key-text" id="subUrl">…</div>
+<button class="icon-btn" id="copyBtn" title="Скопировать">⧉</button>
+<button class="icon-btn" id="qrBtn" title="QR-код">▦</button>
+</div>
+<div class="actions">
+<a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
+<a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
+</div>
+<div class="hint">Ключ не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
+<div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
+</section>
+<section class="stats">
+<div class="stat"><b id="statServers">—</b><span>серверов</span></div>
+<div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
+<div class="stat"><b id="statUpd">—</b><span>обновление</span></div>
+</section>
+<div class="section-head"><h2>Доступные серверы</h2><button id="refreshBtn">Обновить</button></div>
+<div class="servers" id="servers"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+<footer id="footer">Подписка обновляется автоматически</footer>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+(function () {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor('#080c24'); tg.setBackgroundColor && tg.setBackgroundColor('#080c24'); } catch (e) {} }
+  var initData = tg ? tg.initData || '' : '';
+  var headers = initData ? { 'X-Telegram-Init-Data': initData } : {};
+  var data = null;
+
+  function $(id) { return document.getElementById(id); }
+  function toast(text) {
+    var el = $('toast'); el.textContent = text; el.classList.add('show');
+    clearTimeout(toast.t); toast.t = setTimeout(function () { el.classList.remove('show'); }, 1800);
+  }
+  function haptic(type) { try { tg && tg.HapticFeedback && tg.HapticFeedback.impactOccurred(type); } catch (e) {} }
+
+  function render() {
+    if (!data) return;
+    $('subUrl').textContent = data.subscription_url;
+    $('happBtn').href = data.happ;
+    $('incyBtn').href = data.incy;
+
+    var servers = data.servers || [];
+    $('statServers').textContent = servers.length;
+    $('statUpd').textContent = data.interval_min + ' мин';
+    var known = servers.filter(function (s) { return s.latency != null; });
+    if (known.length) {
+      var avg = Math.round(known.reduce(function (a, s) { return a + s.latency; }, 0) / known.length);
+      $('statPing').textContent = avg + ' мс';
+    } else {
+      $('statPing').textContent = '—';
+    }
+
+    $('statusText').textContent = servers.length ? servers.length + ' серверов' : 'нет серверов';
+    $('statusDot').classList.toggle('bad', !servers.length);
+
+    var box = $('servers');
+    if (!servers.length) {
+      box.innerHTML = '<div class="empty">Серверы ещё собираются.<br>Загляните через пару минут — список появится сам.</div>';
+    } else {
+      box.innerHTML = '';
+      servers.forEach(function (s) {
+        var row = document.createElement('div'); row.className = 'srv';
+        var main = document.createElement('div'); main.className = 'srv-main';
+        var name = document.createElement('div'); name.className = 'srv-name';
+        if (s.best) { var b = document.createElement('span'); b.className = 'best'; b.textContent = 'ЛУЧШИЙ'; name.appendChild(b); }
+        name.appendChild(document.createTextNode(s.name));
+        var host = document.createElement('div'); host.className = 'srv-host';
+        host.textContent = s.scheme.toUpperCase() + ' · ' + s.host + ':' + s.port;
+        main.appendChild(name); main.appendChild(host);
+        var ping = document.createElement('div');
+        ping.className = 'ping';
+        ping.style.cssText = 'flex:none;font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.06);color:#9aa3d0';
+        ping.textContent = s.latency == null ? '—' : s.latency + ' мс';
+        row.appendChild(main); row.appendChild(ping);
+        box.appendChild(row);
+      });
+    }
+
+    $('footer').textContent = 'Временный режим Cloudflare · без проверки пинга · обновление каждые ' + data.interval_min + ' мин';
+  }
+
+  function load() {
+    return fetch('/api/subscription', { headers: headers, cache: 'no-store' })
+      .then(function (res) { if (!res.ok) throw new Error('сервис вернул ' + res.status); return res.json(); })
+      .then(function (json) { data = json; render(); })
+      .catch(function (err) {
+        $('statusText').textContent = 'ошибка';
+        $('statusDot').classList.add('bad');
+        $('servers').innerHTML = '<div class="empty">Не удалось загрузить данные.<br>' + String(err.message || err) + '</div>';
+      });
+  }
+
+  $('copyBtn').addEventListener('click', function () {
+    if (!data) return;
+    var text = data.subscription_url;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast('Ключ скопирован'); });
+    } else {
+      var input = document.createElement('textarea');
+      input.value = text; document.body.appendChild(input); input.select();
+      document.execCommand('copy'); input.remove(); toast('Ключ скопирован');
+    }
+    haptic('light');
+  });
+
+  $('qrBtn').addEventListener('click', function () {
+    var wrap = $('qrWrap');
+    if (wrap.classList.contains('open')) { wrap.classList.remove('open'); return; }
+    fetch('/api/qr', { headers: headers, cache: 'no-store' })
+      .then(function (res) { if (!res.ok) throw new Error('qr'); return res.blob(); })
+      .then(function (blob) { $('qrImage').src = URL.createObjectURL(blob); wrap.classList.add('open'); haptic('light'); })
+      .catch(function () { toast('QR недоступен'); });
+  });
+
+  $('refreshBtn').addEventListener('click', function () { haptic('light'); load(); toast('Обновлено'); });
+  ['happBtn', 'incyBtn'].forEach(function (id) { $(id).addEventListener('click', function () { haptic('medium'); }); });
+
+  load();
+  setInterval(load, 60000);
+})();
+</script>
+</body>
+</html>`;
+
+function b64decode(text) {
+  let s = String(text).replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+  while (s.length % 4) s += "=";
+  return atob(s);
+}
+
+function cleanName(value) {
+  return String(value || "").replace(/\s+/g, " ").trim().slice(0, 60);
+}
+
+/** Достаёт host/port/подпись из URI конфига. null — если разобрать нельзя. */
+function endpointOf(uri) {
+  const sep = uri.indexOf("://");
+  if (sep <= 0) return null;
+  const scheme = uri.slice(0, sep).toLowerCase();
+  if (!SUPPORTED.has(scheme)) return null;
+
+  let rest = uri.slice(sep + 3);
+  let name = "";
+  const hash = rest.indexOf("#");
+  if (hash >= 0) {
+    try {
+      name = decodeURIComponent(rest.slice(hash + 1));
+    } catch (e) {
+      name = rest.slice(hash + 1);
+    }
+    rest = rest.slice(0, hash);
+  }
+  const q = rest.indexOf("?");
+  if (q >= 0) rest = rest.slice(0, q);
+  rest = rest.trim();
+  if (!rest) return null;
+
+  let host = "";
+  let port = 0;
+
+  if (scheme === "vmess") {
+    try {
+      const cfg = JSON.parse(b64decode(rest));
+      host = String(cfg.add || "").trim();
+      port = parseInt(cfg.port, 10);
+      if (!name) name = String(cfg.ps || "");
+    } catch (e) {
+      return null;
+    }
+  } else {
+    let hostport = rest;
+    const at = hostport.lastIndexOf("@");
+    if (at >= 0) hostport = hostport.slice(at + 1);
+    if (!hostport.includes(":") && scheme === "ss") {
+      try {
+        const decoded = b64decode(hostport);
+        const at2 = decoded.lastIndexOf("@");
+        if (at2 >= 0) hostport = decoded.slice(at2 + 1);
+      } catch (e) {
+        /* не base64 — оставляем как есть */
+      }
+    }
+    const v6 = hostport.match(/^\[([^\]]+)\]:(\d{1,5})$/);
+    if (v6) {
+      host = v6[1];
+      port = parseInt(v6[2], 10);
+    } else {
+      const idx = hostport.lastIndexOf(":");
+      if (idx <= 0) return null;
+      host = hostport.slice(0, idx).replace(/^\[|\]$/g, "");
+      port = parseInt(hostport.slice(idx + 1), 10);
+    }
+  }
+
+  host = host.replace(/\s+/g, "");
+  if (!host || host.length > 100 || !/^[a-z0-9._:\-]+$/i.test(host)) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+
+  name = cleanName(name) || host + ":" + port;
+  return { scheme, host, port, name, uri };
+}
+
+function parseSource(text) {
+  const out = [];
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.length < 12 || line.length > 4096 || line.indexOf("://") < 0) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+async function fetchSource(url) {
+  try {
+    const res = await fetch(url, {
+      cf: { cacheTtl: CACHE_TTL_SEC, cacheEverything: true },
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) return [];
+    return parseSource(await res.text());
+  } catch (e) {
+    return [];
+  }
+}
+
+/** Делает подписи уникальными: при совпадении имени добавляет адрес. */
+function relabel(items) {
+  const repeated = new Map();
+  for (const item of items) repeated.set(item.name, (repeated.get(item.name) || 0) + 1);
+  const used = new Set();
+  for (const item of items) {
+    const endpoint = item.host + ":" + item.port;
+    let name = repeated.get(item.name) > 1 ? item.name + " · " + endpoint : item.name;
+    let suffix = 2;
+    while (used.has(name)) name = item.name + " · " + endpoint + " (" + suffix++ + ")";
+    used.add(name);
+    item.name = name;
+    item.uri = item.uri.split("#")[0] + "#" + encodeURIComponent(name);
+  }
+  return items;
+}
+
+/** Один общий список для всех: без повторов host:port. */
+async function collect() {
+  const seen = new Set();
+  const items = [];
+  const lists = await Promise.all(SOURCES.map(fetchSource));
+
+  for (const list of lists) {
+    for (const uri of list) {
+      const item = endpointOf(uri);
+      if (!item) continue;
+      const key = item.host.toLowerCase() + ":" + item.port;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(item);
+      if (items.length >= MAX_SERVERS) return relabel(items);
+    }
+  }
+  return relabel(items);
+}
+
+async function servers(base) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const key = new Request(base + "/__cache/servers-v2");
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return await hit.json();
+    } catch (e) {
+      /* кеш недоступен — считаем заново */
+    }
+  }
+
+  const items = await collect();
+  if (cache && items.length) {
+    try {
+      await cache.put(
+        key,
+        new Response(JSON.stringify(items), {
+          headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + CACHE_TTL_SEC },
+        })
+      );
+    } catch (e) {
+      /* ответ всё равно отдадим */
+    }
+  }
+  return items;
+}
+
+function buildSubscription(items) {
+  const lines = [
+    "#profile-title: " + PROFILE_TITLE,
+    "#profile-update-interval: " + Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60)),
+  ];
+  for (const item of items) lines.push(item.uri);
+  return lines.join("\n") + "\n";
+}
+
+async function payload(base) {
+  const items = await servers(base);
+  const url = base + "/sub/" + SUB_TOKEN;
+  return {
+    title: PROFILE_TITLE,
+    subscription_url: url,
+    happ: "happ://add/" + url,
+    incy: "incy://add/" + url,
+    demo: false,
+    mode: "cloudflare",
+    interval_min: UPDATE_INTERVAL_MIN,
+    stats: { alive: items.length, checked: 0, updated_at: new Date().toISOString() },
+    servers: items.map((item) => ({
+      name: item.name,
+      scheme: item.scheme,
+      host: item.host,
+      port: item.port,
+      latency: null,
+      best: false,
+    })),
+  };
+}
+
+function json(data, status) {
+  return new Response(JSON.stringify(data), {
+    status: status || 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+  });
+}
+
+function qrImage(base) {
+  const target =
+    "https://api.qrserver.com/v1/create-qr-code/?size=600x600&margin=8&data=" +
+    encodeURIComponent(base + "/sub/" + SUB_TOKEN);
+  return fetch(target, { cf: { cacheTtl: 86400, cacheEverything: true } });
+}
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const base = url.origin;
+
+    if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
+
+    if (path === "/" || path === "/app" || path === "/index.html") {
+      return new Response(HTML, {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+      });
+    }
+
+    if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });
+    if (path === "/api/subscription") return json(await payload(base));
+
+    if (path === "/api/qr") {
+      try {
+        const res = await qrImage(base);
+        if (!res.ok) return json({ error: "qr unavailable" }, 502);
+        return new Response(res.body, {
+          headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400", ...CORS },
+        });
+      } catch (e) {
+        return json({ error: "qr unavailable" }, 502);
+      }
+    }
+
+    const sub = path.match(/^\/sub\/([^/]+)$/);
+    if (sub) {
+      if (sub[1] !== SUB_TOKEN) {
+        return new Response("unknown subscription", { status: 404, headers: { "Content-Type": "text/plain" } });
+      }
+      const items = await servers(base);
+      if (!items.length) {
+        return new Response("# серверы ещё собираются, попробуйте через пару минут\n", {
+          status: 503,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "120", ...CORS },
+        });
+      }
+      const body = buildSubscription(items);
+      if (url.searchParams.get("format") === "base64") {
+        return new Response(btoa(unescape(encodeURIComponent(body))), {
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+        });
+      }
+      return new Response(body, {
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Profile-Update-Interval": String(Math.max(1, Math.round(UPDATE_INTERVAL_MIN / 60))),
+          "Cache-Control": "no-store",
+          ...CORS,
+        },
+      });
+    }
+
+    return new Response("not found", { status: 404, headers: { "Content-Type": "text/plain" } });
+  },
+};
