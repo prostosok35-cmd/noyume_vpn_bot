@@ -283,13 +283,16 @@ RU_PROBE_NODES = (
 
 
 async def ru_reachability(
-    items: list[dict[str, Any]], concurrency: int = 3
+    items: list[dict[str, Any]], concurrency: int = 4, limit: int = 48
 ) -> dict[str, int]:
     """Сколько из узлов РФ видят host:port. Пустой словарь — API недоступен.
 
     Возвращает {"host:port": число узлов}. -1 в значении означает, что запрос
     к check-host не прошёл: такие адреса просто не переставляем.
     """
+    # Прогоняем только начало пула: этого хватает, чтобы поднять доступные
+    # адреса вверх, а полный перебор упёрся бы в лимит check-host и в минуты Actions.
+    items = items[:limit]
     if not items:
         return {}
     sem = asyncio.Semaphore(concurrency)
@@ -310,8 +313,8 @@ async def ru_reachability(
                     if not request_id:
                         return hostport, -1
                     result: dict[str, Any] | None = None
-                    for _ in range(10):
-                        await asyncio.sleep(1.5)
+                    for _ in range(8):
+                        await asyncio.sleep(1.2)
                         async with session.get(
                             f"https://check-host.net/check-result/{request_id}"
                         ) as response:
