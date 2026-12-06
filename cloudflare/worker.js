@@ -1291,9 +1291,13 @@ const UDP_SCHEMES = new Set(["hysteria2", "hy2", "tuic"]);
  * обычного TLS на разрешённом сайте) и «живой» SNI из популярных сайтов.
  */
 function mobileScore(item) {
-  const port = item.port === 443 ? 0 : item.port === 80 ? 4 : 8;
-  const reality = item.reality ? 0 : 2;
-  return port + reality + sniScore(item);
+  // Порядок: 443 → 80 → запасные порты, внутри — SNI, затем Reality.
+  // SNI важнее Reality: на мобильном ТСПУ режет Reality с зарубежным SNI
+  // первым, а VLESS/WS на 443 с SNI из белого списка РФ проходит.
+  const port = item.port === 443 ? 0 : item.port === 80 ? 100 : 200;
+  const sni = sniScore(item) * 10;
+  const reality = item.reality ? 0 : 1;
+  return port + sni + reality;
 }
 
 /**
@@ -1377,9 +1381,13 @@ async function readAlive(env) {
     if (!items.length) return null;
     // Даже проверенный пул фильтруем под мобильный: 443/80/Cloudflare-порты и
     // только TCP. Если подходящих совсем мало, мобильные всё равно идут первыми,
-    // а остальное добавляется запасом — лучше кривой порт, чем пусто.
+    // а остальное добавляется запасом — лучше кривой порт, чем пусто. UDP
+    // (hysteria2/tuic) запасом не берём никогда: в старом пуле такие записи
+    // ещё могут лежать, а мобильный оператор их душит целиком.
     const mobile = items.filter(isMobileServer);
-    const fallback = items.filter((item) => !isMobileServer(item));
+    const fallback = items.filter(
+      (item) => !isMobileServer(item) && !UDP_SCHEMES.has(item.scheme)
+    );
     const chosen = mobile.length >= MOBILE_MIN ? mobile : mobile.concat(fallback);
     return {
       items: relabel(chosen),

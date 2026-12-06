@@ -170,14 +170,20 @@ class DB:
 
         Из нескольких рабочих конфигураций одного сервера остаётся самая быстрая,
         чтобы в подписке и в приложении не было повторов.
+
+        Порядок — как у воркера: 443 → 80 → запасные порты, внутри по пингу.
+        Hysteria2 (UDP) не отдаём: мобильный оператор душит такой трафик, и
+        самый «быстрый» по пингу сервер оказывался первым в подписке и первым же
+        умирал на телефоне.
         """
         threshold = int(time.time()) - max_age_sec
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT uri, scheme, host, port, latency_ms, last_ok FROM servers
-                WHERE ok = 1 AND last_ok >= ?
-                ORDER BY latency_ms ASC
+                WHERE ok = 1 AND last_ok >= ? AND scheme != 'hysteria2'
+                ORDER BY CASE port WHEN 443 THEN 0 WHEN 80 THEN 1 ELSE 2 END,
+                         latency_ms ASC
                 LIMIT ?
                 """,
                 (threshold, max(limit * 8, 200)),

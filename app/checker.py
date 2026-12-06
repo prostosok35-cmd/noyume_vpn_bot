@@ -90,7 +90,10 @@ class Checker:
             )
             started = time.monotonic()
             try:
-                if not await self._wait_port(port, proc, timeout=2.0):
+                # 5 с, а не 2: при concurrency 20 процессы sing-box на общем
+                # раннере стартуют заметно медленнее, и жёсткие 2 с давали
+                # ложные «прокси не поднялся» — сервер вылетал из подписки живым.
+                if not await self._wait_port(port, proc, timeout=5.0):
                     return False, None, "прокси не поднялся"
 
                 session = await self._get_session()

@@ -212,13 +212,19 @@ def sni_rank(item: dict[str, Any]) -> int:
 
 
 def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
-    """443 → Reality → «живой» SNI → задержка: сначала самое мобильное."""
+    """443 → 80 → запасные порты, внутри — SNI, потом Reality, потом задержка.
+
+    SNI идёт раньше Reality намеренно: на мобильном ТСПУ режет Reality с
+    зарубежным SNI в первую очередь, а обычный VLESS/WS на 443 с SNI из
+    белого списка РФ проходит. Поэтому «российский SNI без Reality» выше
+    «Reality с microsoft.com».
+    """
     item = entry["parsed"]
-    port = 0 if item["port"] == 443 else 4 if item["port"] == 80 else 8
+    port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
     return (
         port,
-        0 if is_reality(item) else 2,
         sni_rank(item),
+        0 if is_reality(item) else 1,
         entry["latency"] or 99999,
     )
 
@@ -263,6 +269,85 @@ async def collect_new(
         return head
     step = offset_hours % len(rest)
     return head + rest[step:] + rest[:step]
+
+
+# Узлы check-host.net в РФ: единственный доступный из Actions способ увидеть,
+# доходит ли адрес с российской сети. Проверка из зарубежного раннера доказывает
+# только то, что сервер жив, а не то, что его пропускает мобильный оператор.
+RU_PROBE_NODES = (
+    "ru1.node.check-host.net",
+    "ru2.node.check-host.net",
+    "ru3.node.check-host.net",
+    "ru4.node.check-host.net",
+)
+
+
+async def ru_reachability(
+    items: list[dict[str, Any]], concurrency: int = 3
+) -> dict[str, int]:
+    """Сколько из узлов РФ видят host:port. Пустой словарь — API недоступен.
+
+    Возвращает {"host:port": число узлов}. -1 в значении означает, что запрос
+    к check-host не прошёл: такие адреса просто не переставляем.
+    """
+    if not items:
+        return {}
+    sem = asyncio.Semaphore(concurrency)
+    timeout = aiohttp.ClientTimeout(total=40, sock_read=20)
+    headers = {"Accept": "application/json", "User-Agent": "noyume-vpn"}
+
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async def one(item: dict[str, Any]) -> tuple[str, int]:
+            hostport = f"{item['host']}:{item['port']}"
+            params: list[tuple[str, str]] = [("host", hostport)]
+            params += [("node", node) for node in RU_PROBE_NODES]
+            async with sem:
+                try:
+                    async with session.get(
+                        "https://check-host.net/check-tcp", params=params
+                    ) as response:
+                        request_id = (await response.json()).get("request_id")
+                    if not request_id:
+                        return hostport, -1
+                    result: dict[str, Any] | None = None
+                    for _ in range(10):
+                        await asyncio.sleep(1.5)
+                        async with session.get(
+                            f"https://check-host.net/check-result/{request_id}"
+                        ) as response:
+                            result = await response.json()
+                        if result and all(value is not None for value in result.values()):
+                            break
+                    seen = sum(
+                        1
+                        for value in (result or {}).values()
+                        if isinstance(value, list) and value and value[0] is None
+                    )
+                    return hostport, seen
+                except Exception:  # noqa: BLE001 — внешний сервис, не повод падать
+                    return hostport, -1
+
+        return {hostport: seen for hostport, seen in await asyncio.gather(*(one(i) for i in items))}
+
+
+def reorder_by_ru(
+    alive: list[dict[str, Any]], reach: dict[str, int]
+) -> list[dict[str, Any]]:
+    """Сначала адреса, которые видят с РФ; недоступные — в конец.
+
+    Если API не ответил ни по одному адресу, порядок не трогаем: без данных
+    лучше прежний список, чем случайная перестановка.
+    """
+    known = {hp: seen for hp, seen in reach.items() if seen >= 0}
+    if not any(seen > 0 for seen in known.values()):
+        return alive
+
+    def key(entry: dict[str, Any]) -> tuple[int, int]:
+        item = entry["parsed"]
+        hp = f"{item['host']}:{item['port']}"
+        return (0 if known.get(hp, 0) > 0 else 1, -known.get(hp, 0))
+
+    return sorted(alive, key=key)
 
 
 async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
@@ -365,6 +450,17 @@ async def run(args: argparse.Namespace) -> int:
 
     regular_alive = regular_alive[:regular_cap]
 
+    # Шаг 3: доступность с российских сетей. Раннер Actions — зарубежный, поэтому
+    # без этого шага «белый список» мог целиком состоять из адресов, которые
+    # мобильный оператор не пропускает: проверка говорит «жив», телефон — нет.
+    if not args.no_ru_probe:
+        reach = await ru_reachability([e["parsed"] for e in white_alive + regular_alive])
+        if reach:
+            seen_ru = sum(1 for value in reach.values() if value > 0)
+            print(f"узлы РФ видят {seen_ru} из {len(reach)} адресов")
+        white_alive = reorder_by_ru(white_alive, reach)
+        regular_alive = reorder_by_ru(regular_alive, reach)
+
     await checker.close()
 
     payload = {
@@ -402,7 +498,9 @@ def main() -> int:
     parser.add_argument("--min-batch", type=int, default=60)
     # Сетевой фильтр (ступень 1): дёшево, поэтому гоняем весь список источников.
     parser.add_argument("--prefilter-concurrency", type=int, default=200)
-    parser.add_argument("--prefilter-timeout", type=float, default=2.5)
+    # 4 с, а не 2.5: TCP-рукопожатие до мобильного/далёкого узла с потерей
+    # пакетов не укладывается в 2.5 с, и живой сервер отсекался ещё до sing-box.
+    parser.add_argument("--prefilter-timeout", type=float, default=4.0)
     # Бюджет дорогих проверок трафиком (ступень 2).
     parser.add_argument("--max-checks-white", type=int, default=400)
     parser.add_argument("--max-checks-regular", type=int, default=120)
@@ -414,6 +512,9 @@ def main() -> int:
     # --fresh: не брать пул, собрать всё заново (пригодится, если пул испорчен)
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
+    # если сервис недоступен или не нужен.
+    parser.add_argument("--no-ru-probe", action="store_true")
     return asyncio.run(run(parser.parse_args()))
 
 
