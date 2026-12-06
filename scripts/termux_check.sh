@@ -13,8 +13,9 @@
 #   termux-wake-lock
 #
 # Запуск:
-#   export ALIVE_TOKEN=...        # тот же токен, что в Sites → Secrets
 #   bash scripts/termux_check.sh  # один прогон (~5–10 минут)
+# Токен скрипт берёт из .github/workflows/check-alive.yml сам; export ALIVE_TOKEN=...
+# нужен только чтобы подставить другой токен.
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
 #
 # Телефон и GitHub Actions работают параллельно: пул с телефона пишется
@@ -26,9 +27,20 @@ ALIVE_URL="${ALIVE_URL:-https://noyume-vpn-90fo5n.freebuff.site/alive}"
 REPO_DIR="${REPO_DIR:-$HOME/noyume_vpn_bot}"
 INTERVAL="${INTERVAL:-1800}"
 
+# Токен не нужно копировать руками: он уже лежит в workflow-файле этого репозитория.
+# Ручной export оставлен для случая, когда надо подставить другой токен.
 if [ -z "${ALIVE_TOKEN:-}" ]; then
-  echo "Не задан ALIVE_TOKEN. Это тот же токен, что Sites → Secrets → ALIVE_TOKEN:"
-  echo '  export ALIVE_TOKEN=...'
+  ALIVE_TOKEN=$(sed -n "s/.*secrets\.ALIVE_TOKEN || '\([^']*\)'.*/\1/p" \
+    "$REPO_DIR/.github/workflows/check-alive.yml" 2>/dev/null | head -n 1 || true)
+  if [ -n "$ALIVE_TOKEN" ]; then
+    export ALIVE_TOKEN
+    echo "ALIVE_TOKEN взят из .github/workflows/check-alive.yml"
+  fi
+fi
+
+if [ -z "${ALIVE_TOKEN:-}" ]; then
+  echo "Не задан ALIVE_TOKEN и не нашёлся в .github/workflows/check-alive.yml."
+  echo "Задайте его без угловых скобок: export ALIVE_TOKEN=ваш_токен"
   exit 1
 fi
 
