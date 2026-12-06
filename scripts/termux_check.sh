@@ -17,6 +17,7 @@
 # Токен скрипт берёт из .github/workflows/check-alive.yml сам; export ALIVE_TOKEN=...
 # нужен только чтобы подставить другой токен.
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
+#   bash scripts/termux_check.sh --update # обновить код с GitHub (нужен VPN)
 #
 # Телефон и GitHub Actions работают параллельно: пул с телефона пишется
 # в отдельную таблицу и в подписке идёт первым, результаты Actions — запасом.
@@ -26,6 +27,16 @@ set -euo pipefail
 ALIVE_URL="${ALIVE_URL:-https://noyume-vpn-90fo5n.freebuff.site/alive}"
 REPO_DIR="${REPO_DIR:-$HOME/noyume_vpn_bot}"
 INTERVAL="${INTERVAL:-1800}"
+
+# Обновление кода — отдельным режимом, а не перед каждым прогоном.
+# С мобильной сети РФ github.com не открывается: обычное `git pull` висело
+# две минуты и всё равно падало. Кандидатов и пул телефон теперь берёт с сайта,
+# поэтому проверка работает и без GitHub; код обновляется редко и с VPN.
+if [ "${1:-}" = "--update" ]; then
+  echo "Обновляю код из GitHub — нужен VPN, без него github.com не открывается."
+  git -C "$REPO_DIR" pull --ff-only
+  exit $?
+fi
 
 # Токен не нужно копировать руками: он уже лежит в workflow-файле этого репозитория.
 # Ручной export оставлен для случая, когда надо подставить другой токен.
@@ -66,10 +77,6 @@ python -c "import aiohttp" 2>/dev/null || {
 
 # Не даём Android усыпить процесс и оборвать проверку.
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-
-if [ -d "$REPO_DIR/.git" ]; then
-  git -C "$REPO_DIR" pull --ff-only || echo "git pull не удался — проверяю тем, что есть"
-fi
 
 # Включённый VPN ломает саму суть проверки: трафик уходит через зарубежный
 # выход, и «живыми» оказываются серверы, которые ваш оператор не пропускает.

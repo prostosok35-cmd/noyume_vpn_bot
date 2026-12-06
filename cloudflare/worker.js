@@ -113,6 +113,7 @@ const RATE_PER_MIN = {
   "/api/device/revoke": 12,
   "/api/qr": 30,
   "/alive": 30,
+  "/candidates": 20,
   "/tg": 60,
   "/cron/check": 6,
 };
@@ -1242,6 +1243,72 @@ async function fetchSource(url) {
   }
 }
 
+/**
+ * Кандидаты для проверки с телефона.
+ *
+ * С мобильной сети РФ GitHub закрыт целиком: и github.com, и
+ * raw.githubusercontent.com не отвечают, поэтому прогон в Termux не мог
+ * скачать ни одного источника. Зато домен сайта открыт, а у Cloudflare
+ * GitHub доступен — воркер скачивает источники сам и отдаёт их телефону.
+ * Порядок источников сохраняется: свежее и проверенное остаётся в начале.
+ */
+async function gatherCandidates(sources, limit) {
+  const seen = new Set();
+  const out = [];
+  const lists = await Promise.all(sources.map(fetchSource));
+  for (const list of lists) {
+    for (const uri of list) {
+      const item = endpointOf(uri);
+      if (!item || isPrivateHost(item.host)) continue;
+      const key = (item.host + ":" + item.port).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(uri);
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+const CANDIDATES_TTL_SEC = 600;
+const CANDIDATES_WHITE_LIMIT = 1500;
+const CANDIDATES_REGULAR_LIMIT = 600;
+
+async function candidatePayload(ctx) {
+  const key = new Request("https://noyume.internal/candidates");
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return await hit.text();
+    } catch (e) {
+      /* кеш недоступен — просто собираем заново */
+    }
+  }
+  const [white, regular] = await Promise.all([
+    gatherCandidates(WHITELIST_SOURCES, CANDIDATES_WHITE_LIMIT),
+    gatherCandidates(REGULAR_SOURCES, CANDIDATES_REGULAR_LIMIT),
+  ]);
+  const body = JSON.stringify({
+    ok: true,
+    white,
+    regular,
+    updated_at: new Date().toISOString(),
+  });
+  if (cache) {
+    const stored = new Response(body, {
+      headers: { "Content-Type": "application/json", "Cache-Control": "max-age=" + CANDIDATES_TTL_SEC },
+    });
+    try {
+      if (ctx && ctx.waitUntil) ctx.waitUntil(cache.put(key, stored));
+      else await cache.put(key, stored);
+    } catch (e) {
+      /* без кеша тоже работает */
+    }
+  }
+  return body;
+}
+
 /** Короткий отпечаток конфига: Happ видит новый сервер, когда меняются его параметры. */
 function shortHash(text) {
   let h = 2166136261;
@@ -1942,6 +2009,21 @@ export default {
         saved ? { ok: true, white: white.length, regular: regular.length } : { error: "storage unavailable" },
         saved ? 200 : 503
       );
+    }
+
+    // Кандидаты для проверки с телефона (Termux): GitHub с мобильной сети
+    // недоступен, а этот домен открыт. Отдаём только проверяющему — token.
+    if (path === "/candidates") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
+      const body = await candidatePayload(ctx);
+      return new Response(body, {
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...BASE_HEADERS,
+        },
+      });
     }
 
     if (path === "/api/qr") {

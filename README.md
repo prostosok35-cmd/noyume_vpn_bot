@@ -323,7 +323,8 @@ HTTP-запросом и публикует в подписку только т�
 pkg update && pkg install -y python sing-box git
 pip install aiohttp
 git clone https://github.com/prostosok35-cmd/noyume_vpn_bot ~/noyume_vpn_bot
-export ALIVE_TOKEN=...   # тот же токен, что Sites → Secrets → ALIVE_TOKEN
+# Токен вручную задавать не нужно: скрипт берёт его из
+# .github/workflows/check-alive.yml (тот же, что Sites → Secrets → ALIVE_TOKEN).
 ```
 
 Запуск (один прогон ~5–10 минут):
@@ -335,6 +336,30 @@ bash ~/noyume_vpn_bot/scripts/termux_check.sh
 
 Постоянный режим — раз в 30 минут: `... --loop`. Параметры прогона настроены под
 телефон (6 параллельных проверок вместо 20).
+
+### Без GitHub: кандидаты и пул — с сайта
+
+С мобильной сети РФ `github.com` и `raw.githubusercontent.com` не открываются,
+поэтому раньше прогон с телефона собирал ноль кандидатов (все источники —
+`TimeoutError`). Теперь источники скачивает воркер (у Cloudflare GitHub
+доступен) и отдаёт телефону по `GET /candidates` с тем же `x-alive-token`:
+
+```bash
+curl -s https://noyume-vpn-90fo5n.freebuff.site/candidates \
+  -H "x-alive-token: $ALIVE_TOKEN" | head -c 200
+```
+
+Порядок загрузки кандидатов: сайт → прямые источники (если GitHub всё-таки
+открылся) → локальный кеш прошлого удачного прогона
+(`~/.cache/noyume/candidates-white.txt`). Поэтому проверка идёт без VPN, а кеш
+спасает даже когда в этот момент недоступен и сайт.
+
+Код в Termux при этом не обновляется сам — `git pull` без VPN виснет на две
+минуты. Для обновления есть отдельный режим, его запускают редко и с VPN:
+
+```bash
+bash ~/noyume_vpn_bot/scripts/termux_check.sh --update
+```
 
 Если прогон дал `живых 0 из N`, под этой строкой печатаются причины (например,
 `таймаут · i/o timeout`) — по ним видно, сеть оператора не пускает трафик или

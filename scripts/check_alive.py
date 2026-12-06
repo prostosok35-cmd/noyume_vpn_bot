@@ -285,34 +285,109 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
     )
 
 
-async def collect_new(
+def candidates_url(alive_url: str) -> str:
+    """Адрес списка кандидатов — тот же домен, что у /alive."""
+    if not alive_url:
+        return ""
+    if alive_url.endswith("/alive"):
+        return alive_url[: -len("/alive")] + "/candidates"
+    return alive_url.rsplit("/", 1)[0] + "/candidates"
+
+
+def cache_file(name: str) -> Path:
+    base = Path(os.getenv("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "noyume" / f"candidates-{name}.txt"
+
+
+def read_cache(name: str) -> list[str]:
+    try:
+        text = cache_file(name).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def write_cache(name: str, uris: list[str]) -> None:
+    """Кеш кандидатов — удобство, а не условие работы: ошибки записи глотаем."""
+    path = cache_file(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(uris) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+async def fetch_site_candidates(
+    session: aiohttp.ClientSession, url: str, token: str, name: str
+) -> list[str]:
+    """Кандидаты с нашего сайта: GitHub с мобильной сети закрыт, а он открыт."""
+    if not url or not token:
+        return []
+    try:
+        async with session.get(url, headers={"x-alive-token": token}) as response:
+            if response.status != 200:
+                print(f"кандидаты с сайта: HTTP {response.status}")
+                return []
+            data = await response.json()
+    except Exception as exc:  # noqa: BLE001 — перейдём к источникам/кешу
+        print(f"кандидаты с сайта недоступны ({type(exc).__name__})")
+        return []
+    uris = [uri for uri in data.get(name, []) if isinstance(uri, str)]
+    if uris:
+        print(f"кандидаты с сайта · {name}: {len(uris)}")
+    return uris
+
+
+async def candidate_uris(
     session: aiohttp.ClientSession,
+    name: str,
     sources: tuple[str, ...],
-    limit: int,
-    skip_hosts: set[str],
-    offset_hours: int = 0,
+    url: str,
+    token: str,
+) -> list[str]:
+    """Список кандидатов: сайт → источники → кеш прошлого удачного прогона.
+
+    Порядок не случаен. На мобильном операторе РФ GitHub не открывается вообще,
+    поэтому источники там и не пытаются скачаться, а сайт открыт. Кеш нужен на
+    случай, когда недоступно и то и другое: лучше проверить прошлый список, чем
+    закончить прогон с нулём кандидатов.
+    """
+    uris = await fetch_site_candidates(session, url, token, name)
+    if uris:
+        write_cache(name, uris)
+        return uris
+    bodies = await asyncio.gather(*(fetch_uris(session, source) for source in sources))
+    gathered = [uri for body in bodies for uri in body]
+    if gathered:
+        write_cache(name, gathered)
+        return gathered
+    cached = read_cache(name)
+    if cached:
+        print(f"источники недоступны — беру кеш прошлого прогона · {name}: {len(cached)}")
+    return cached
+
+
+def select_candidates(
+    uris: list[str], skip_hosts: set[str], offset_hours: int = 0
 ) -> list[dict[str, Any]]:
-    """Полный список кандидатов в нужном порядке (limit — только порядок среза)."""
-    """Кандидаты из источников, которых нет в пуле (по хосту).
+    """Кандидаты в нужном порядке, без хостов из пула и без мобильного мусора.
 
     Свежие конфиги лежат в начале каждого источника, но быстро вымирают и они же
     занимали все проверки. Поэтому половина идёт из головы (там шанс выше),
     а вторая половина — ротацией по хвосту раз в час: так за несколько прогонов
     просматривается весь список, а не одни и те же строки.
     """
-    bodies = await asyncio.gather(*(fetch_uris(session, url) for url in sources))
     seen: set[str] = set()
     parsed: list[dict[str, Any]] = []
-    for uris in bodies:
-        for uri in uris:
-            item = parse_uri(uri)
-            if not item or not is_mobile(item):
-                continue
-            host = str(item["host"]).lower()
-            if host in skip_hosts or host in seen:
-                continue
-            seen.add(host)
-            parsed.append(item)
+    for uri in uris:
+        item = parse_uri(uri)
+        if not item or not is_mobile(item):
+            continue
+        host = str(item["host"]).lower()
+        if host in skip_hosts or host in seen:
+            continue
+        seen.add(host)
+        parsed.append(item)
 
     if not parsed:
         return []
@@ -476,14 +551,19 @@ async def run(args: argparse.Namespace) -> int:
 
     offset_hours = int(time.time() // 3600)
     timeout = aiohttp.ClientTimeout(total=60, sock_read=40)
+    # Сайт — основной путь за кандидатами: с мобильной сети РФ GitHub (и
+    # raw.githubusercontent.com) не открывается вовсе, а домен сайта открыт.
+    c_url = args.candidates or candidates_url(url)
+    candidates_source = c_url or "источники"
     if need_white:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            candidates = await collect_new(
-                session, WHITELIST_SOURCES, 10**6, pool_hosts, offset_hours
+            uris = await candidate_uris(
+                session, "white", WHITELIST_SOURCES, c_url, token
             )
-        print(f"белых кандидатов из источников: {len(candidates)}")
+        candidates = select_candidates(uris, pool_hosts, offset_hours)
+        print(f"белых кандидатов ({candidates_source}): {len(candidates)}")
         reachable = await prefilter(
             candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
         )
@@ -517,9 +597,10 @@ async def run(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            regular_candidates = await collect_new(
-                session, REGULAR_SOURCES, 10**6, pool_hosts, offset_hours
+            uris = await candidate_uris(
+                session, "regular", REGULAR_SOURCES, c_url, token
             )
+        regular_candidates = select_candidates(uris, pool_hosts, offset_hours)
         reachable_regular = await prefilter(
             regular_candidates, args.prefilter_concurrency, args.prefilter_timeout, "обычные"
         )
@@ -582,6 +663,8 @@ def main() -> int:
     parser.add_argument("--singbox", default=os.getenv("SINGBOX_BIN", "sing-box"))
     parser.add_argument("--url", default="")
     parser.add_argument("--token", default="")
+    # Список кандидатов от сайта (по умолчанию — /candidates рядом с /alive).
+    parser.add_argument("--candidates", default=os.getenv("CANDIDATES_URL", ""))
     parser.add_argument("--concurrency", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=6.0)
     parser.add_argument("--min-batch", type=int, default=60)
