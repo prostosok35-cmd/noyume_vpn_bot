@@ -236,7 +236,17 @@ async function dispatchCheck(env, force) {
         body: JSON.stringify({ ref: GH_REF }),
       }
     );
-    return { ok: res.status === 204, status: res.status };
+    // 204 — запуск создан. Иначе отдаём текст ошибки GitHub (там нет секретов),
+    // чтобы поломку токена было видно прямо из /cron/check.
+    let detail = "";
+    if (res.status !== 204) {
+      try {
+        detail = (await res.text()).slice(0, 200);
+      } catch (e) {
+        detail = "";
+      }
+    }
+    return { ok: res.status === 204, status: res.status, detail: detail || undefined };
   } catch (e) {
     return { ok: false, reason: "network" };
   }
