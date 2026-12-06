@@ -23,9 +23,9 @@ const PROFILE_TITLE = "Noyume VPN";
 // показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
 const SUPPORT_URL = "https://t.me/noyume_vpn_bot";
 // Подписка привязана к аккаунту Telegram (id из initData), а не к ссылке-ключу.
-// Бесплатно — 3 устройства. Дополнительное устройство: 10 звёзд на 30 дней
+// Бесплатно — 1 устройство. Каждое следующее: 10 звёзд на 30 дней
 // (Telegram Stars, валюта XTR). Купленные слоты складываются и продлеваются.
-const BASE_DEVICES = 3;
+const BASE_DEVICES = 1;
 const SLOT_STARS = 10;
 const SLOT_DAYS = 30;
 // Подпись initData принимаем недельной давности: вкладка мини-приложения
@@ -320,7 +320,7 @@ async function activeSlots(env, telegramId) {
   }
 }
 
-/** Лимит устройств: 3 бесплатно + докупленные. */
+/** Лимит устройств: 1 бесплатно + докупленные. */
 async function deviceLimit(env, telegramId) {
   const slots = await activeSlots(env, telegramId);
   return BASE_DEVICES + slots.count;
