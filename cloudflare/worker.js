@@ -89,9 +89,20 @@ const WHITELIST_SOURCES = [
 ];
 
 // Обычные публичные сборники — только для группы «обычные серверы».
+// Список широкий намеренно: телефон берёт кандидатов через /candidates, а
+// бесплатные серверы живут часами, поэтому чем больше источников, тем больше
+// пройдёт проверку с сети оператора.
 const REGULAR_SOURCES = [
   "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
   "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+  "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+  "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray",
+  "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt",
+  "https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2",
+  "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
+  "https://raw.githubusercontent.com/ripaojiedian/freenode/main/sub",
+  "https://raw.githubusercontent.com/freefq/free/master/v2",
+  "https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/server.txt",
 ];
 
 const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
@@ -1272,7 +1283,7 @@ async function gatherCandidates(sources, limit) {
 
 const CANDIDATES_TTL_SEC = 600;
 const CANDIDATES_WHITE_LIMIT = 1500;
-const CANDIDATES_REGULAR_LIMIT = 600;
+const CANDIDATES_REGULAR_LIMIT = 1500;
 
 async function candidatePayload(ctx) {
   const key = new Request("https://noyume.internal/candidates");
@@ -1325,6 +1336,11 @@ function relabel(items) {
   for (const item of items) repeated.set(item.name, (repeated.get(item.name) || 0) + 1);
   const used = new Set();
   for (const item of items) {
+    // Иконка страны — из подписи, из города/страны в имени или из домена.
+    // Без неё запись остаётся как есть: лучше безымянный рабочий сервер,
+    // чем выброшенный.
+    const flag = flagOf(item);
+    if (flag && !FLAG_RE.test(item.name)) item.name = flag + " " + item.name;
     const endpoint = item.host + ":" + item.port;
     const hash = shortHash(item.uri);
     let base = repeated.get(item.name) > 1 ? item.name + " · " + endpoint : item.name;
@@ -1351,6 +1367,116 @@ function separator(label) {
 }
 
 const UDP_SCHEMES = new Set(["hysteria2", "hy2", "tuic"]);
+
+// Иконки стран: по ним видно, что это за сервер, без «серых» строк в Happ.
+// Порядок важен: сначала длинные названия, потом двухбуквенные коды (они
+// ищутся отдельным словом, чтобы "de" не совпало внутри другого слова).
+const COUNTRY_FLAGS = [
+  ["\u{1F1F3}\u{1F1F1}", ["netherlands", "holland", "amsterdam", "rotterdam", "nl"]],
+  ["\u{1F1E9}\u{1F1EA}", ["germany", "deutschland", "frankfurt", "berlin", "nuremberg", "de"]],
+  ["\u{1F1FA}\u{1F1F8}", ["united states", "usa", "america", "new york", "los angeles", "seattle", "dallas", "miami", "ashburn", "us"]],
+  ["\u{1F1EC}\u{1F1E7}", ["united kingdom", "england", "london", "manchester", "uk", "gb"]],
+  ["\u{1F1EB}\u{1F1F7}", ["france", "paris", "marseille", "fr"]],
+  ["\u{1F1EB}\u{1F1EE}", ["finland", "helsinki", "fi"]],
+  ["\u{1F1F8}\u{1F1EA}", ["sweden", "stockholm", "se"]],
+  ["\u{1F1E8}\u{1F1ED}", ["switzerland", "zurich", "geneva", "ch"]],
+  ["\u{1F1E6}\u{1F1F9}", ["austria", "vienna", "at"]],
+  ["\u{1F1F5}\u{1F1F1}", ["poland", "warsaw", "pl"]],
+  ["\u{1F1F1}\u{1F1F9}", ["lithuania", "vilnius", "lt"]],
+  ["\u{1F1F1}\u{1F1FB}", ["latvia", "riga", "lv"]],
+  ["\u{1F1EA}\u{1F1EA}", ["estonia", "tallinn", "ee"]],
+  ["\u{1F1F9}\u{1F1F7}", ["turkey", "istanbul", "tr"]],
+  ["\u{1F1F8}\u{1F1EC}", ["singapore", "sg"]],
+  ["\u{1F1EF}\u{1F1F5}", ["japan", "tokyo", "osaka", "jp"]],
+  ["\u{1F1ED}\u{1F1F0}", ["hong kong", "hongkong", "hk"]],
+  ["\u{1F1F0}\u{1F1F7}", ["korea", "seoul", "kr"]],
+  ["\u{1F1E8}\u{1F1E6}", ["canada", "toronto", "montreal", "ca"]],
+  ["\u{1F1E6}\u{1F1FA}", ["australia", "sydney", "au"]],
+  ["\u{1F1E7}\u{1F1F7}", ["brazil", "sao paulo", "br"]],
+  ["\u{1F1EE}\u{1F1F3}", ["india", "mumbai", "in"]],
+  ["\u{1F1E6}\u{1F1EA}", ["emirates", "dubai", "ae"]],
+  ["\u{1F1EE}\u{1F1F1}", ["israel", "tel aviv", "il"]],
+  ["\u{1F1E8}\u{1F1FF}", ["czech", "prague", "cz"]],
+  ["\u{1F1F7}\u{1F1F4}", ["romania", "bucharest", "ro"]],
+  ["\u{1F1E7}\u{1F1EC}", ["bulgaria", "sofia", "bg"]],
+  ["\u{1F1ED}\u{1F1FA}", ["hungary", "budapest", "hu"]],
+  ["\u{1F1FA}\u{1F1E6}", ["ukraine", "kyiv", "kiev", "ua"]],
+  ["\u{1F1F2}\u{1F1E9}", ["moldova", "chisinau", "md"]],
+  ["\u{1F1E6}\u{1F1F2}", ["armenia", "yerevan", "am"]],
+  ["\u{1F1EC}\u{1F1EA}", ["georgia", "tbilisi", "ge"]],
+  ["\u{1F1F0}\u{1F1FF}", ["kazakhstan", "almaty", "kz"]],
+  ["\u{1F1EE}\u{1F1F9}", ["italy", "milan", "rome", "it"]],
+  ["\u{1F1EA}\u{1F1F8}", ["spain", "madrid", "barcelona", "es"]],
+  ["\u{1F1F3}\u{1F1F4}", ["norway", "oslo", "no"]],
+  ["\u{1F1E9}\u{1F1F0}", ["denmark", "copenhagen", "dk"]],
+  ["\u{1F1EE}\u{1F1EA}", ["ireland", "dublin", "ie"]],
+  ["\u{1F1E7}\u{1F1EA}", ["belgium", "brussels", "be"]],
+  ["\u{1F1F1}\u{1F1FA}", ["luxembourg", "lu"]],
+  ["\u{1F1EE}\u{1F1F8}", ["iceland", "reykjavik", "is"]],
+  ["\u{1F1F2}\u{1F1FD}", ["mexico", "mx"]],
+  ["\u{1F1E6}\u{1F1F7}", ["argentina", "buenos aires", "ar"]],
+  ["\u{1F1FF}\u{1F1E6}", ["south africa", "johannesburg", "za"]],
+  ["\u{1F1F9}\u{1F1ED}", ["thailand", "bangkok", "th"]],
+  ["\u{1F1FB}\u{1F1F3}", ["vietnam", "hanoi", "vn"]],
+  ["\u{1F1EE}\u{1F1E9}", ["indonesia", "jakarta", "id"]],
+  ["\u{1F1F2}\u{1F1FE}", ["malaysia", "kuala lumpur", "my"]],
+  ["\u{1F1F5}\u{1F1ED}", ["philippines", "manila", "ph"]],
+  ["\u{1F1F7}\u{1F1FA}", ["russia", "russian", "moscow", "spb", "saint petersburg", "novosibirsk", "ru"]],
+];
+const FLAG_RE = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
+
+/**
+ * Флаг страны из текста подписи: сначала полные названия, потом коды.
+ * Двухбуквенный код учитывается только капсом ("DE", "NL"): строчные "in",
+ * "no", "at", "is" — обычные английские слова, и без этого список стран
+ * раскрашивался бы случайно.
+ */
+function flagFromText(text) {
+  const raw = String(text || "");
+  const low = " " + raw.toLowerCase().replace(/[_/|·()[\]]+/g, " ") + " ";
+  if (!low.trim()) return "";
+  const codes = new Set(
+    raw
+      .split(/[^A-Za-z]+/)
+      .filter((token) => token.length === 2 && token === token.toUpperCase())
+      .map((token) => token.toUpperCase())
+  );
+  for (const [flag, words] of COUNTRY_FLAGS) {
+    for (const word of words) {
+      if (word.length <= 2 ? codes.has(word.toUpperCase()) : low.includes(word)) return flag;
+    }
+  }
+  return "";
+}
+
+/** Иконка сервера: готовая из имени, иначе страна/город, иначе домен SNI. */
+function flagOf(item) {
+  const own = String(item.name || "").match(FLAG_RE);
+  if (own) return own[0];
+  const byName = flagFromText(item.name);
+  if (byName) return byName;
+  for (const host of [item.sni, item.host]) {
+    const text = String(host || "");
+    if (!text.includes(".")) continue;
+    const tld = text.split(".").pop().toUpperCase();
+    const flag = flagFromText(tld);
+    if (flag) return flag;
+  }
+  return "";
+}
+
+/** Российский сервер: в подписке не нужен, VPN берут ради зарубежного интернета. */
+function isRussianItem(item) {
+  if (flagOf(item) === "\u{1F1F7}\u{1F1FA}") return true;
+  const text = String(item.name || "").toLowerCase();
+  if (text.includes("\u0440\u043e\u0441\u0441\u0438\u044f") || text.includes("\u043c\u043e\u0441\u043a\u0432\u0430")) return true;
+  return /(^|[\s|·(\-_])(ru|rus|russia|russian|moscow|spb)([\s|·)\-_.]|$)/.test(text);
+}
+
+function isRussianUri(uri) {
+  const item = endpointOf(uri);
+  return Boolean(item) && isRussianItem(item);
+}
 
 /**
  * Мобильные операторы РФ обычно не трогают 443 и гораздо охотнее режут
@@ -1498,6 +1624,8 @@ async function readAlive(env) {
     }
     if (auto) {
       for (const item of auto.items) {
+        // Российские серверы в пуле Actions — мусор от прошлых прогонов.
+        if (isRussianItem(item)) continue;
         const key = (item.host + ":" + item.port).toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -1618,7 +1746,7 @@ async function serversFromSources(base) {
 }
 
 const GROUP_TITLES = {
-  phone: "═══ ПРОВЕРЕНО ЧЕРЕЗ ВАШУ СЕТЬ ═══",
+  phone: "═══ ПРОВЕРЕНО ЧЕРЕЗ НАШУ СЕТЬ ═══",
   white: "═══ МОБИЛЬНЫЕ · БЕЛЫЙ СПИСОК ═══",
   regular: "═══ ОБЫЧНЫЕ СЕРВЕРА ═══",
 };
@@ -1998,12 +2126,20 @@ export default {
           cleared ? 200 : 503
         );
       }
-      const white = sanitizeServers(data.white, 300);
-      const regular = sanitizeServers(data.regular, 300);
+      const origin = String(data.origin || "");
+      let white = sanitizeServers(data.white, 600);
+      let regular = sanitizeServers(data.regular, 600);
+      // GitHub Actions присылает только иностранные серверы: российские
+      // конфиги в подписке не нужны (VPN берут ради зарубежного интернета).
+      // С телефона берём всё, что реально работает: там фильтр — сеть оператора.
+      if (origin !== "phone") {
+        white = white.filter((uri) => !isRussianUri(uri));
+        regular = regular.filter((uri) => !isRussianUri(uri));
+      }
       if (!white.length && !regular.length) return json({ error: "empty" }, 400);
       // Пул с телефона (Termux) лежит отдельно от пула Actions: они не
       // перетирают друг друга, а склеиваются в подписке (телефонные первыми).
-      const table = String(data.origin || "") === "phone" ? "alive_phone" : "alive";
+      const table = origin === "phone" ? "alive_phone" : "alive";
       const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0, table);
       return json(
         saved ? { ok: true, white: white.length, regular: regular.length } : { error: "storage unavailable" },

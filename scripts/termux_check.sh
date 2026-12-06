@@ -4,8 +4,10 @@
 # Зачем: чекер в GitHub Actions стоит за границей, поэтому «живым» у него бывает
 # сервер, который ваш оператор не пропускает. Здесь проверка идёт с той же SIM,
 # что и Happ, — такие серверы попадают в подписку отдельной группой
-# «ПРОВЕРЕНО ЧЕРЕЗ ВАШУ СЕТЬ», выше результатов Actions. Оба пула хранятся
-# отдельно и не перетирают друг друга.
+# «ПРОВЕРЕНО ЧЕРЕЗ НАШУ СЕТЬ», выше результатов Actions. Оба пула хранятся
+# отдельно и не перетирают друг друга. Телефон — единственный фильтр «работает
+# ли это у меня»: он берёт все рабочие конфиги из всех источников, российские
+# в том числе, и накапливает их пул от прогона к прогону.
 #
 # Установка (один раз), в Termux:
 #   pkg update && pkg install -y python sing-box git
@@ -13,7 +15,7 @@
 #   termux-wake-lock
 #
 # Запуск:
-#   bash scripts/termux_check.sh  # один прогон (~5–10 минут)
+#   bash scripts/termux_check.sh  # один прогон (обычно 5–15 минут, потолок 30)
 # Токен скрипт берёт из .github/workflows/check-alive.yml сам; export ALIVE_TOKEN=...
 # нужен только чтобы подставить другой токен.
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
@@ -112,6 +114,8 @@ python -c "import aiohttp" 2>/dev/null || {
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 
 run_once() {
+  local started
+  started=$(date +%s)
   echo "=== $(date '+%Y-%m-%d %H:%M:%S') проверка с телефона ==="
   # Про VPN решает сам чекер: наличие tun-интерфейса ничего не говорит (при
   # раздельном туннелировании он есть, а трафик Termux идёт напрямую). Он смотрит,
@@ -129,20 +133,27 @@ run_once() {
     --origin phone \
     --concurrency 6 \
     --timeout 8 \
-    --prefilter-concurrency 48 \
-    --prefilter-timeout 6 \
-    --max-checks-white 300 \
-    --max-checks-regular 60 \
-    --limit-white 80 \
-    --limit-regular 20 \
+    --prefilter-concurrency 64 \
+    --prefilter-timeout 5 \
+    --max-checks-white 400 \
+    --max-checks-regular 120 \
+    --limit-white 150 \
+    --limit-regular 40 \
+    --no-ru-probe \
+    --budget-minutes 30 \
     "${allow[@]}" || echo "прогон завершился с ошибкой — пул не тронут"
+  RUN_SECONDS=$(( $(date +%s) - started ))
 }
 
 if [ "${1:-}" = "--loop" ]; then
   while true; do
     run_once
-    echo "следующая проверка через $((INTERVAL / 60)) мин"
-    sleep "$INTERVAL"
+    # Ждём до следующего окна с учётом того, сколько шёл прогон: иначе
+    # «раз в 30 минут» на деле превращается в 30 минут + время проверки.
+    wait_for=$(( INTERVAL - RUN_SECONDS ))
+    [ "$wait_for" -lt 60 ] && wait_for=60
+    echo "прогон занял $((RUN_SECONDS / 60)) мин, следующая проверка через $((wait_for / 60)) мин"
+    sleep "$wait_for"
   done
 else
   run_once

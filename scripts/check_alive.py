@@ -29,7 +29,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import aiohttp
 
@@ -58,6 +58,14 @@ WHITELIST_SOURCES = (
 REGULAR_SOURCES = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
     "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt",
+    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray",
+    "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt",
+    "https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2",
+    "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
+    "https://raw.githubusercontent.com/ripaojiedian/freenode/main/sub",
+    "https://raw.githubusercontent.com/freefq/free/master/v2",
+    "https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/server.txt",
 )
 
 UDP_SCHEMES = ("hysteria2", "hy2", "tuic")
@@ -320,6 +328,9 @@ async def check_items(
     главная причина «пул похудел»: сами серверы живы, а проверка не дошла.
     """
 
+    if not items:
+        return []
+
     async def one(item: dict[str, Any]) -> dict[str, Any]:
         attempts = 1 + max(0, retry)
         ok = False
@@ -355,6 +366,34 @@ def is_reality(item: dict[str, Any]) -> bool:
 def is_mobile(item: dict[str, Any]) -> bool:
     """Что имеет шанс работать на мобильном операторе РФ: TCP на мобильном порту."""
     return item["port"] in MOBILE_PORTS and item["scheme"] not in UDP_SCHEMES
+
+
+# Подписи, по которым видно, что сервер российский. В подписке такие не нужны:
+# VPN берут, чтобы попасть в зарубежный интернет, а не в свои же сайты.
+RU_MARKERS = (
+    "\U0001F1F7\U0001F1FA",
+    "russia",
+    "russian",
+    "\u0440\u043e\u0441\u0441\u0438\u044f",
+    "\u043c\u043e\u0441\u043a\u0432\u0430",
+    "moscow",
+    "saint petersburg",
+    "\u0441\u0430\u043d\u043a\u0442-\u043f\u0435\u0442\u0435\u0440\u0431\u0443\u0440\u0433",
+    "novosibirsk",
+    "\u043d\u043e\u0432\u043e\u0441\u0438\u0431\u0438\u0440\u0441\u043a",
+)
+
+
+def looks_russian(item: dict[str, Any]) -> bool:
+    """Сервер явно российский: подпись в ссылке или домен .ru/.su."""
+    text = str(item.get("uri") or "").lower()
+    if "#" in text:
+        text = text.split("#", 1)[1]
+    label = unquote(text)
+    if any(marker in label for marker in RU_MARKERS):
+        return True
+    host = str(item.get("host") or "").lower()
+    return host.endswith(".ru") or host.endswith(".su")
 
 
 def sni_rank(item: dict[str, Any]) -> int:
@@ -978,7 +1017,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # и в пул попадают серверы, которые оператор не пропускает. Выключать VPN
     # не нужно: если VPN-клиент умеет раздельное туннелирование и Termux из него
     # исключён, запросы идут напрямую и эта проверка проходит.
-    if not (args.publish_pending or args.clear_phone) and not args.allow_vpn:
+    # --foreign-only — это режим GitHub Actions: раннер за границей по
+    # определению, и проверка здесь не про сеть оператора, поэтому защита от
+    # «проверки через VPN» к нему не относится.
+    if not (args.publish_pending or args.clear_phone or args.foreign_only) and not args.allow_vpn:
         via = await egress_via_vpn()
         if via:
             print(
@@ -996,6 +1038,8 @@ async def _run_inner(args: argparse.Namespace) -> int:
         # Обратный случай тоже проговариваем: по логу должно быть видно, что
         # проверка шла с сети оператора, а не «наверное, напрямую».
         print("сеть: Termux идёт напрямую (GitHub с мобильной сети закрыт) — проверка с сети оператора")
+    elif args.foreign_only:
+        print("сеть: зарубежный раннер GitHub Actions — собираю только иностранные серверы")
 
     # Только досылка отложенного списка: без sing-box и без проверок.
     if args.publish_pending:
@@ -1051,6 +1095,13 @@ async def _run_inner(args: argparse.Namespace) -> int:
         return 2
 
     started = time.monotonic()
+    # Потолок времени прогона: телефон занят, и висеть час на проверках нельзя.
+    # Когда время вышло, добирать новых не начинаем, но уже проверенное публикуем.
+    deadline = started + args.budget_minutes * 60 if args.budget_minutes > 0 else None
+
+    def in_budget() -> bool:
+        return deadline is None or time.monotonic() < deadline
+
     white_alive: list[dict[str, Any]] = []
     regular_alive: list[dict[str, Any]] = []
     pool_hosts: set[str] = set()
@@ -1061,7 +1112,11 @@ async def _run_inner(args: argparse.Namespace) -> int:
     if not args.fresh:
         pool_white, pool_regular, pool_loaded = await fetch_pool(url, token)
         # Старый пул тоже чистим: всё, что не 443/80 или UDP, больше не держим.
-        pool_items = [item for item in parse_many(pool_white) if is_mobile(item)]
+        # В режиме Actions белые из пула всё равно выбрасываются (их приносит
+        # телефон), поэтому и не перепроверяем: это десятки лишних проверок.
+        pool_items = (
+            [] if args.foreign_only else [item for item in parse_many(pool_white) if is_mobile(item)]
+        )
         pool_regular_items = [item for item in parse_many(pool_regular) if is_mobile(item)]
         pool_hosts = {str(item["host"]).lower() for item in pool_items + pool_regular_items}
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
@@ -1072,8 +1127,18 @@ async def _run_inner(args: argparse.Namespace) -> int:
             checker, pool_regular_items, "пул · обычные", retry=2
         )
 
+    # Actions: только иностранные серверы. Белые списки РФ и российские
+    # конфиги — забота телефона: пользователю нужен доступ к зарубежным сайтам,
+    # а не к своим же.
+    if args.foreign_only:
+        white_alive = []
+        regular_alive = [
+            entry for entry in regular_alive if not looks_russian(entry["parsed"])
+        ]
+
     # Шаг 2: добираем недостающее из источников.
-    need_white = max(0, args.limit_white - len(white_alive))
+    need_white = 0 if args.foreign_only else max(0, args.limit_white - len(white_alive))
+    white_sources = () if args.foreign_only else WHITELIST_SOURCES
     checked = len(white_alive) + len(regular_alive)
     print(f"не хватает белых: {need_white}")
 
@@ -1082,7 +1147,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Сайт — основной путь за кандидатами: с мобильной сети РФ GitHub (и
     # raw.githubusercontent.com) не открывается вовсе, а домен сайта открыт.
     c_url = args.candidates or candidates_url(url)
-    if need_white:
+    if need_white and white_sources:
         async with aiohttp.ClientSession(
             timeout=timeout,
             connector=site_connector(),
@@ -1090,7 +1155,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
             headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, source = await candidate_uris(
-                session, "white", WHITELIST_SOURCES, c_url, token
+                session, "white", white_sources, c_url, token
             )
         candidates = select_candidates(uris, pool_hosts, offset_hours)
         print(f"белых кандидатов ({source}): {len(candidates)}")
@@ -1102,7 +1167,12 @@ async def _run_inner(args: argparse.Namespace) -> int:
         # и добираем порциями до лимита, пока не кончится бюджет проверок.
         budget = args.max_checks_white
         pos = 0
-        while pos < len(reachable) and budget > 0 and len(white_alive) < args.limit_white:
+        while (
+            in_budget()
+            and pos < len(reachable)
+            and budget > 0
+            and len(white_alive) < args.limit_white
+        ):
             remaining = args.limit_white - len(white_alive)
             take = min(budget, len(reachable) - pos, max(args.min_batch, remaining * 3))
             batch = reachable[pos : pos + take]
@@ -1117,13 +1187,20 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Обычные серверы — только запас: сколько их в списке, зависит от того,
     # сколько нашлось живых белых (чтобы они не занимали полсписка).
     white_target = min(len(white_alive), args.limit_white)
-    regular_cap = max(
-        args.min_regular, min(args.limit_regular, round(white_target * args.regular_share))
+    # В режиме «только иностранные» белых нет, и запас не от чего считать:
+    # отдаём весь лимит обычных.
+    regular_cap = (
+        args.limit_regular
+        if args.foreign_only
+        else max(
+            args.min_regular,
+            min(args.limit_regular, round(white_target * args.regular_share)),
+        )
     )
     need_regular = max(0, regular_cap - len(regular_alive))
     print(f"обычные: цель {regular_cap}, не хватает {need_regular}")
 
-    if need_regular:
+    if need_regular and in_budget():
         async with aiohttp.ClientSession(
             timeout=timeout,
             connector=site_connector(),
@@ -1134,6 +1211,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
                 session, "regular", REGULAR_SOURCES, c_url, token
             )
         regular_candidates = select_candidates(uris, pool_hosts, offset_hours)
+        if args.foreign_only:
+            regular_candidates = [
+                item for item in regular_candidates if not looks_russian(item)
+            ]
         reachable_regular = await prefilter(
             regular_candidates, args.prefilter_concurrency, args.prefilter_timeout, "обычные"
         )
@@ -1148,7 +1229,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Шаг 3: доступность с российских сетей. Раннер Actions — зарубежный, поэтому
     # без этого шага «белый список» мог целиком состоять из адресов, которые
     # мобильный оператор не пропускает: проверка говорит «жив», телефон — нет.
-    if not args.no_ru_probe:
+    if not args.no_ru_probe and not args.foreign_only:
         reach = await ru_reachability([e["parsed"] for e in white_alive + regular_alive])
         if reach:
             seen_ru = sum(1 for value in reach.values() if value > 0)
@@ -1258,6 +1339,11 @@ def main() -> int:
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.
     parser.add_argument("--no-ru-probe", action="store_true")
+    # --foreign-only: режим GitHub Actions. Российские конфиги и белые списки РФ
+    # не трогаем вовсе — их собирает и проверяет телефон (Termux).
+    parser.add_argument("--foreign-only", action="store_true")
+    # --budget-minutes: потолок длительности прогона; 0 — без ограничения.
+    parser.add_argument("--budget-minutes", type=float, default=0.0)
     # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.
     parser.add_argument("--origin", default=os.getenv("ALIVE_ORIGIN", ""))
     return asyncio.run(run(parser.parse_args()))
