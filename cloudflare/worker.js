@@ -1624,8 +1624,10 @@ async function readAlive(env) {
     }
     if (auto) {
       for (const item of auto.items) {
-        // Российские серверы в пуле Actions — мусор от прошлых прогонов.
-        if (isRussianItem(item)) continue;
+        // Российский сервер в группе «обычные» бесполезен: через него не
+        // открыть заблокированные сайты. А вот белый список (обход по SNI)
+        // как раз часто стоит на российских адресах — его не трогаем.
+        if (item.group === "regular" && isRussianItem(item)) continue;
         const key = (item.host + ":" + item.port).toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -2129,11 +2131,12 @@ export default {
       const origin = String(data.origin || "");
       let white = sanitizeServers(data.white, 600);
       let regular = sanitizeServers(data.regular, 600);
-      // GitHub Actions присылает только иностранные серверы: российские
-      // конфиги в подписке не нужны (VPN берут ради зарубежного интернета).
+      // Actions присылает и белые списки (обход белых/чёрных списков РКН), и
+      // иностранные серверы. Российские адреса выкидываем только из «обычных»:
+      // через них не открыть заблокированные сайты. В белой группе российский
+      // адрес — норма: там важен SNI из белого списка, а не страна выхода.
       // С телефона берём всё, что реально работает: там фильтр — сеть оператора.
       if (origin !== "phone") {
-        white = white.filter((uri) => !isRussianUri(uri));
         regular = regular.filter((uri) => !isRussianUri(uri));
         // Серверы с иконкой страны — вперёд: в Happ такие видно сразу,
         // а безымянные остаются запасом, когда с серверами туго.

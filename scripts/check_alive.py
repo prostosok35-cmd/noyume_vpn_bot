@@ -1201,12 +1201,20 @@ async def _run_inner(args: argparse.Namespace) -> int:
     if not args.fresh:
         pool_white, pool_regular, pool_loaded = await fetch_pool(url, token)
         # Старый пул тоже чистим: всё, что не 443/80 или UDP, больше не держим.
-        # В режиме Actions белые из пула всё равно выбрасываются (их приносит
-        # телефон), поэтому и не перепроверяем: это десятки лишних проверок.
+        # В ручном режиме --foreign-only белые из пула выбрасываются (их
+        # приносит телефон), поэтому и не перепроверяем: это лишние проверки.
         pool_items = (
             [] if args.foreign_only else [item for item in parse_many(pool_white) if is_mobile(item)]
         )
-        pool_regular_items = [item for item in parse_many(pool_regular) if is_mobile(item)]
+        # --skip-foreign: с мобильной сети зарубежные серверы напрямую не
+        # открываются, поэтому их перепроверка здесь — гарантированные 502.
+        # Раньше телефон тратил на это десять минут и публиковал пустоту;
+        # зарубежный пул собирает Actions, телефон его не трогает.
+        pool_regular_items = (
+            []
+            if args.skip_foreign
+            else [item for item in parse_many(pool_regular) if is_mobile(item)]
+        )
         pool_hosts = {str(item["host"]).lower() for item in pool_items + pool_regular_items}
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
         # на стороне Actions не выбивал рабочие серверы из подписки.
@@ -1216,9 +1224,8 @@ async def _run_inner(args: argparse.Namespace) -> int:
             checker, pool_regular_items, "пул · обычные", retry=2
         )
 
-    # Actions: только иностранные серверы. Белые списки РФ и российские
-    # конфиги — забота телефона: пользователю нужен доступ к зарубежным сайтам,
-    # а не к своим же.
+    # --foreign-only — ручной режим «только зарубежные»: белые списки не трогаем.
+    # Обычный прогон (и GitHub Actions) собирает оба пула.
     if args.foreign_only:
         white_alive = []
         regular_alive = [
@@ -1279,7 +1286,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # В режиме «только иностранные» белых нет, и запас не от чего считать:
     # отдаём весь лимит обычных.
     regular_cap = (
-        args.limit_regular
+        0
+        if args.skip_foreign
+        else args.limit_regular
         if args.foreign_only
         else max(
             args.min_regular,
@@ -1287,7 +1296,13 @@ async def _run_inner(args: argparse.Namespace) -> int:
         )
     )
     need_regular = max(0, regular_cap - len(regular_alive))
-    print(f"обычные: цель {regular_cap}, не хватает {need_regular}")
+    if args.skip_foreign:
+        print(
+            "обычные: пропускаю — зарубежные серверы проверяет GitHub Actions "
+            "(с этой сети они напрямую не открываются)"
+        )
+    else:
+        print(f"обычные: цель {regular_cap}, не хватает {need_regular}")
 
     if need_regular and in_budget():
         async with aiohttp.ClientSession(
@@ -1319,7 +1334,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # без этого шага «белый список» мог целиком состоять из адресов, которые
     # мобильный оператор не пропускает: проверка говорит «жив», телефон — нет.
     if not args.no_ru_probe and not args.foreign_only:
-        reach = await ru_reachability([e["parsed"] for e in white_alive + regular_alive])
+        reach = await ru_reachability(
+            [e["parsed"] for e in white_alive + regular_alive],
+            limit=args.ru_probe_limit,
+        )
         if reach:
             seen_ru = sum(1 for value in reach.values() if value > 0)
             print(f"узлы РФ видят {seen_ru} из {len(reach)} адресов")
@@ -1436,9 +1454,15 @@ def main() -> int:
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.
     parser.add_argument("--no-ru-probe", action="store_true")
-    # --foreign-only: режим GitHub Actions. Российские конфиги и белые списки РФ
-    # не трогаем вовсе — их собирает и проверяет телефон (Termux).
+    # Сколько адресов проверять через check-host.net. Каждый идёт до 15 секунд,
+    # поэтому в Actions (где бюджет минуты считаются) лучше меньше.
+    parser.add_argument("--ru-probe-limit", type=int, default=48)
+    # --foreign-only: только иностранные серверы, без белых списков (ручной режим).
     parser.add_argument("--foreign-only", action="store_true")
+    # --skip-foreign: не перепроверять и не добирать обычные (зарубежные)
+    # серверы. Включается в Termux: с мобильной сети они всё равно не
+    # открываются, их пул собирает GitHub Actions.
+    parser.add_argument("--skip-foreign", action="store_true")
     # --budget-minutes: потолок длительности прогона; 0 — без ограничения.
     parser.add_argument("--budget-minutes", type=float, default=0.0)
     # --no-flags: не дописывать иконки стран (если geo-API недоступен).
