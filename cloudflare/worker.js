@@ -39,12 +39,28 @@ const LAST_SEEN_STEP_MS = 6 * 3600 * 1000;
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 150;
-// 90% — белые списки, 10% — обычные публичные серверы (как запас, они чаще блокируются).
-const WHITE_SHARE = 0.9;
-// Мобильные операторы РФ режут нестандартные порты гораздо охотнее 443. Поэтому
-// в подписку идут только 443/80 и только TCP: UDP-схемы (hysteria/tuic) мобильный
-// оператор часто блокирует целиком.
-const MOBILE_PORTS = new Set([443, 80]);
+// 80% — белые списки, 20% — обычные публичные серверы. Чем строже доля белых,
+// тем чаще пул остаётся полупустым: публичные конфиги живут часами.
+const WHITE_SHARE = 0.8;
+// Мобильные операторы РФ режут нестандартные порты гораздо охотнее 443, но
+// классика Cloudflare (2053/2083/2087/2096) и 8443 иногда проходят. Держим их
+// последними: они нужны, только когда 443/80 не хватает. UDP-схемы
+// (hysteria/tuic) мобильный оператор часто блокирует целиком — их не берём.
+const MOBILE_PORTS = new Set([443, 80, 8443, 2053, 2083, 2087, 2096]);
+// Если «мобильных» конфигов меньше этого числа — не выбрасываем остальной пул,
+// а отдаём мобильные первыми и добиваем остальным: пустая подписка хуже,
+// чем лишний нестандартный порт.
+const MOBILE_MIN = 6;
+// SNI, которые мобильные операторы режут реже всего: для них такой трафик
+// неотличим от обычного TLS к популярному сайту. Конфиги с ними идут первыми.
+const PREFERRED_SNI = [
+  "google", "gstatic", "googleapis", "youtube",
+  "microsoft", "windowsupdate", "live.com", "bing",
+  "apple", "icloud", "mzstatic",
+  "cloudflare", "cdn",
+  "yandex", "ya.ru", "vk.com", "userapi",
+  "mail.ru", "ok.ru", "sber", "ozon", "wildberries", "avito", "gosuslugi",
+];
 // Внутри группы большинство ставим на 443: мобильные операторы режут его реже.
 const PORT443_SHARE = 0.75;
 
@@ -1038,6 +1054,13 @@ function isMobileServer(item) {
   return Boolean(item) && MOBILE_PORTS.has(item.port) && !UDP_SCHEMES.has(item.scheme);
 }
 
+/** 0 — SNI из популярных у операторов сайтов, 1 — любой другой, 2 — SNI нет. */
+function sniScore(item) {
+  const sni = String(item.sni || "").toLowerCase();
+  if (!sni) return 2;
+  return PREFERRED_SNI.some((known) => sni.includes(known)) ? 0 : 1;
+}
+
 /** Идентичность сервера для дедупа: хост + SNI + публичный ключ Reality. */
 function identityOf(item) {
   return (item.host + "|" + (item.sni || "") + "|" + (item.pbk || "")).toLowerCase();
@@ -1153,13 +1176,13 @@ const UDP_SCHEMES = new Set(["hysteria2", "hy2", "tuic"]);
 
 /**
  * Мобильные операторы РФ обычно не трогают 443 и гораздо охотнее режут
- * нестандартные порты. Внутри 443 первыми идут Reality-конфиги: их трафик
- * неотличим от обычного TLS на разрешённом сайте.
+ * нестандартные порты. Дальше по важности: Reality (трафик неотличим от
+ * обычного TLS на разрешённом сайте) и «живой» SNI из популярных сайтов.
  */
 function mobileScore(item) {
-  const port = item.port === 443 ? 0 : 2;
-  const reality = item.reality ? 0 : 1;
-  return port + reality;
+  const port = item.port === 443 ? 0 : item.port === 80 ? 4 : 8;
+  const reality = item.reality ? 0 : 2;
+  return port + reality + sniScore(item);
 }
 
 /**
@@ -1241,10 +1264,12 @@ async function readAlive(env) {
       }
     }
     if (!items.length) return null;
-    // Даже проверенный пул фильтруем под мобильный: 443/80 и только TCP.
-    // Если подходящих совсем мало, отдаём всё — лучше кривой порт, чем пусто.
+    // Даже проверенный пул фильтруем под мобильный: 443/80/Cloudflare-порты и
+    // только TCP. Если подходящих совсем мало, мобильные всё равно идут первыми,
+    // а остальное добавляется запасом — лучше кривой порт, чем пусто.
     const mobile = items.filter(isMobileServer);
-    const chosen = mobile.length >= 15 ? mobile : items;
+    const fallback = items.filter((item) => !isMobileServer(item));
+    const chosen = mobile.length >= MOBILE_MIN ? mobile : mobile.concat(fallback);
     return {
       items: relabel(chosen),
       updated_at: Number(row.updated_at),

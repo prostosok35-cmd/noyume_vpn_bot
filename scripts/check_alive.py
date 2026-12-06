@@ -55,8 +55,18 @@ REGULAR_SOURCES = (
 
 UDP_SCHEMES = ("hysteria2", "hy2", "tuic")
 # Мобильные операторы РФ режут нестандартные порты сильнее всего, поэтому пул
-# держим только на 443/80 и только TCP.
-MOBILE_PORTS = (443, 80)
+# держим на 443/80 и классике Cloudflare (2053/2083/2087/2096) + 8443, только TCP.
+# Нестандартные порты — запас: в порядке они идут последними.
+MOBILE_PORTS = (443, 80, 8443, 2053, 2083, 2087, 2096)
+# SNI популярных у операторов сайтов: такой трафик неотличим от обычного TLS.
+PREFERRED_SNI = (
+    "google", "gstatic", "googleapis", "youtube",
+    "microsoft", "windowsupdate", "live.com", "bing",
+    "apple", "icloud", "mzstatic",
+    "cloudflare", "cdn",
+    "yandex", "ya.ru", "vk.com", "userapi",
+    "mail.ru", "ok.ru", "sber", "ozon", "wildberries", "avito", "gosuslugi",
+)
 
 
 async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
@@ -143,17 +153,26 @@ def parse_many(uris: list[str]) -> list[dict[str, Any]]:
 
 
 async def check_items(
-    checker: Checker, items: list[dict[str, Any]], label: str, retry: bool = False
+    checker: Checker, items: list[dict[str, Any]], label: str, retry: int = 0
 ) -> list[dict[str, Any]]:
     """Проверяет конфиги и возвращает живые в исходном порядке.
 
-    retry — для пула: один сбой не повод выкидывать сервер, который уже работал.
+    retry — число дополнительных попыток для пула: разовый сбой сети не повод
+    выкидывать сервер, который только что работал. У публичных конфигов это
+    главная причина «пул похудел»: сами серверы живы, а проверка не дошла.
     """
 
     async def one(item: dict[str, Any]) -> dict[str, Any]:
-        ok, latency, error = await checker.check(item["outbound"])
-        if not ok and retry:
+        attempts = 1 + max(0, retry)
+        ok = False
+        latency: float | None = None
+        error: str | None = None
+        for attempt in range(attempts):
             ok, latency, error = await checker.check(item["outbound"])
+            if ok:
+                break
+            if attempt + 1 < attempts:
+                await asyncio.sleep(1.5)
         return {"ok": ok, "latency": latency, "error": error, "parsed": item}
 
     results = await asyncio.gather(*(one(item) for item in items))
@@ -168,17 +187,27 @@ def is_reality(item: dict[str, Any]) -> bool:
 
 
 def is_mobile(item: dict[str, Any]) -> bool:
-    """Что имеет шанс работать на мобильном операторе РФ: TCP на 443 или 80."""
+    """Что имеет шанс работать на мобильном операторе РФ: TCP на мобильном порту."""
     return item["port"] in MOBILE_PORTS and item["scheme"] not in UDP_SCHEMES
 
 
-def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int]:
-    """443 → Reality → TCP → задержка: так выжившее в первую очередь мобильное."""
+def sni_rank(item: dict[str, Any]) -> int:
+    """0 — SNI популярного сайта, 1 — любой другой, 2 — SNI нет."""
+    tls = item["outbound"].get("tls") or {}
+    sni = str(tls.get("server_name") or "").lower()
+    if not sni:
+        return 2
+    return 0 if any(known in sni for known in PREFERRED_SNI) else 1
+
+
+def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
+    """443 → Reality → «живой» SNI → задержка: сначала самое мобильное."""
     item = entry["parsed"]
+    port = 0 if item["port"] == 443 else 4 if item["port"] == 80 else 8
     return (
-        0 if item["port"] == 443 else 2,
-        0 if is_reality(item) else 1,
-        1 if item["scheme"] in UDP_SCHEMES else 0,
+        port,
+        0 if is_reality(item) else 2,
+        sni_rank(item),
         entry["latency"] or 99999,
     )
 
@@ -255,9 +284,13 @@ async def run(args: argparse.Namespace) -> int:
         pool_items = [item for item in parse_many(pool_white) if is_mobile(item)]
         pool_regular_items = [item for item in parse_many(pool_regular) if is_mobile(item)]
         pool_hosts = {str(item["host"]).lower() for item in pool_items + pool_regular_items}
-        pool_checked = await check_items(checker, pool_items, "пул · белые", retry=True)
+        # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
+        # на стороне Actions не выбивал рабочие серверы из подписки.
+        pool_checked = await check_items(checker, pool_items, "пул · белые", retry=2)
         white_alive = pool_checked
-        regular_alive = await check_items(checker, pool_regular_items, "пул · обычные", retry=True)
+        regular_alive = await check_items(
+            checker, pool_regular_items, "пул · обычные", retry=2
+        )
 
     # Шаг 2: добираем недостающее из источников.
     need_white = max(0, args.limit_white - len(white_alive))
