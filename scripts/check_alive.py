@@ -136,7 +136,9 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
     """
     if not url or not token:
         return [], []
-    timeout = aiohttp.ClientTimeout(total=20)
+    # С мобильного сети ответ с пулом идёт заметно дольше, чем публикация:
+    # 20 секунд на попытку регулярно кончались таймаутом, и прогон шёл «с нуля».
+    timeout = aiohttp.ClientTimeout(total=45, connect=15)
     data: dict[str, Any] | None = None
     for attempt in range(3):
         try:
