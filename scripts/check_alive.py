@@ -1103,10 +1103,18 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # и в пул попадают серверы, которые оператор не пропускает. Выключать VPN
     # не нужно: если VPN-клиент умеет раздельное туннелирование и Termux из него
     # исключён, запросы идут напрямую и эта проверка проходит.
-    # --foreign-only — это режим GitHub Actions: раннер за границей по
-    # определению, и проверка здесь не про сеть оператора, поэтому защита от
-    # «проверки через VPN» к нему не относится.
-    if not (args.publish_pending or args.clear_phone or args.foreign_only) and not args.allow_vpn:
+    # GitHub Actions тоже за границей по определению: адрес, закрытый с
+    # мобильной сети, у раннера открыт. Без поблажки страховка срабатывала на
+    # каждом прогоне (exit 3 через секунду после старта — так и случилось,
+    # когда из workflow убрали --foreign-only).
+    in_actions = os.getenv("GITHUB_ACTIONS") == "true"
+    if not (
+        args.publish_pending
+        or args.clear_phone
+        or args.foreign_only
+        or args.allow_vpn
+        or in_actions
+    ):
         via = await egress_via_vpn()
         if via:
             print(
@@ -1126,6 +1134,11 @@ async def _run_inner(args: argparse.Namespace) -> int:
         print("сеть: Termux идёт напрямую (GitHub с мобильной сети закрыт) — проверка с сети оператора")
     elif args.foreign_only:
         print("сеть: зарубежный раннер GitHub Actions — собираю только иностранные серверы")
+    elif in_actions:
+        print(
+            "сеть: зарубежный раннер GitHub Actions — проверяю белые списки "
+            "и иностранные серверы"
+        )
 
     # Только досылка отложенного списка: без sing-box и без проверок.
     if args.publish_pending:
