@@ -204,6 +204,7 @@ run_once() {
     --skip-foreign \
     --no-ru-probe \
     --budget-minutes 20 \
+    --pool-share 0.4 \
     "${allow[@]}" || echo "прогон завершился с ошибкой — пул не тронут"
   RUN_SECONDS=$(( $(date +%s) - started ))
 }

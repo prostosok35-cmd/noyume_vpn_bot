@@ -359,6 +359,39 @@ async def check_items(
     return alive
 
 
+async def check_pool(
+    checker: Checker,
+    items: list[dict[str, Any]],
+    label: str,
+    retry: int,
+    deadline: float | None,
+    chunk: int = 24,
+) -> list[dict[str, Any]]:
+    """Перепроверка старого пула порциями, с потолком времени.
+
+    Пул может быть большим и почти полностью мёртвым. Три попытки на адрес
+    при concurrency 6 занимают больше двадцати минут, и до новых кандидатов
+    очередь не доходит — прогон публикует только выживших из старого пула.
+    Поэтому пул проверяется только до отведённой доли бюджета.
+    """
+    alive: list[dict[str, Any]] = []
+    pos = 0
+    while pos < len(items):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        batch = items[pos : pos + chunk]
+        pos += len(batch)
+        alive += await check_items(
+            checker, batch, f"{label} ({pos}/{len(items)})", retry=retry
+        )
+    if pos < len(items):
+        print(
+            f"{label}: время на перепроверку вышло, "
+            f"{len(items) - pos} адресов не проверял — освобождаю время новым"
+        )
+    return alive
+
+
 def is_reality(item: dict[str, Any]) -> bool:
     tls = item["outbound"].get("tls") or {}
     return bool(tls.get("reality"))
@@ -427,6 +460,18 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
         0 if is_reality(item) else 1,
         entry["latency"] or 99999,
     )
+
+
+def candidate_key(item: dict[str, Any]) -> tuple[int, int, int]:
+    """Порядок проверки кандидатов: 443, SNI из белого списка, не Reality.
+
+    Бюджет проверок ограничен, а раньше он тратился в порядке источников:
+    Reality с произвольным SNI занимал проверки раньше конфигов, которые
+    оператор действительно пропускает. Сортировка стабильная, поэтому
+    ротация внутри групп одинакового качества сохраняется.
+    """
+    port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
+    return (port, sni_rank(item), 0 if is_reality(item) else 1)
 
 
 def candidates_url(alive_url: str) -> str:
@@ -1209,6 +1254,14 @@ async def _run_inner(args: argparse.Namespace) -> int:
     def in_budget() -> bool:
         return deadline is None or time.monotonic() < deadline
 
+    # Доля бюджета на перепроверку старого пула; остальное — новым кандидатам.
+    # Иначе большой мёртвый пул съедает прогон, и добор не начинается.
+    pool_deadline = None
+    if deadline is not None:
+        pool_deadline = started + (deadline - started) * min(
+            1.0, max(0.0, args.pool_share)
+        )
+
     white_alive: list[dict[str, Any]] = []
     regular_alive: list[dict[str, Any]] = []
     pool_hosts: set[str] = set()
@@ -1236,10 +1289,15 @@ async def _run_inner(args: argparse.Namespace) -> int:
         pool_hosts = {str(item["host"]).lower() for item in pool_items + pool_regular_items}
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
         # на стороне Actions не выбивал рабочие серверы из подписки.
-        pool_checked = await check_items(checker, pool_items, "пул · белые", retry=2)
-        white_alive = pool_checked
-        regular_alive = await check_items(
-            checker, pool_regular_items, "пул · обычные", retry=2
+        white_alive = await check_pool(
+            checker, pool_items, "пул · белые", retry=2, deadline=pool_deadline
+        )
+        regular_alive = await check_pool(
+            checker,
+            pool_regular_items,
+            "пул · обычные",
+            retry=2,
+            deadline=pool_deadline,
         )
 
     # --foreign-only — ручной режим «только зарубежные»: белые списки не трогаем.
@@ -1276,6 +1334,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
         reachable = await prefilter(
             candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
         )
+        reachable.sort(key=candidate_key)
 
         # Ступень 2: дорогая проверка трафиком — только по отсеянным адресам,
         # и добираем порциями до лимита, пока не кончится бюджет проверок.
@@ -1483,6 +1542,8 @@ def main() -> int:
     parser.add_argument("--skip-foreign", action="store_true")
     # --budget-minutes: потолок длительности прогона; 0 — без ограничения.
     parser.add_argument("--budget-minutes", type=float, default=0.0)
+    # --pool-share: какую долю бюджета можно потратить на перепроверку пула.
+    parser.add_argument("--pool-share", type=float, default=0.5)
     # --no-flags: не дописывать иконки стран (если geo-API недоступен).
     parser.add_argument("--no-flags", action="store_true")
     # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.

@@ -14,6 +14,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 SUPPORTED = ("vless", "vmess", "trojan", "ss", "hysteria2", "hy2")
 
+# Транспорт, которого нет в sing-box. Такой конфиг нельзя честно проверить,
+# и нельзя делать вид, что это обычный TCP: проверка гарантированно упадёт и
+# займёт место в лимите. Поэтому разбор возвращает None и конфиг отбрасывается.
+UNSUPPORTED_TRANSPORT = object()
+
 _B64_RE = re.compile(r"^[A-Za-z0-9+/_\-\s]+={0,2}$")
 
 
@@ -57,7 +62,9 @@ def _tls_from_query(query: dict[str, list[str]], host_fallback: str = "") -> dic
     return tls
 
 
-def _transport_from_query(query: dict[str, list[str]], host_fallback: str = "") -> dict[str, Any] | None:
+def _transport_from_query(
+    query: dict[str, list[str]], host_fallback: str = ""
+) -> dict[str, Any] | None | object:
     net = (_q(query, "type", "tcp") or "tcp").lower()
     path = unquote(_q(query, "path", "/")) or "/"
     host = _q(query, "host") or host_fallback
@@ -78,7 +85,7 @@ def _transport_from_query(query: dict[str, list[str]], host_fallback: str = "") 
         return transport
     if net == "http":
         return {"type": "http", "path": path, "host": [h for h in host.split(",") if h]}
-    return None  # xhttp / kcp / quic и прочее пока не поддерживаем
+    return UNSUPPORTED_TRANSPORT  # xhttp / kcp / quic и прочее
 
 
 def _vless(parts, query: dict[str, list[str]]) -> dict[str, Any] | None:
@@ -99,6 +106,8 @@ def _vless(parts, query: dict[str, list[str]]) -> dict[str, Any] | None:
     if tls:
         outbound["tls"] = tls
     transport = _transport_from_query(query)
+    if transport is UNSUPPORTED_TRANSPORT:
+        return None
     if transport:
         outbound["transport"] = transport
     return outbound
@@ -173,6 +182,8 @@ def _trojan(parts, query: dict[str, list[str]]) -> dict[str, Any] | None:
         "tls": tls,
     }
     transport = _transport_from_query(query)
+    if transport is UNSUPPORTED_TRANSPORT:
+        return None
     if transport:
         outbound["transport"] = transport
     return outbound
