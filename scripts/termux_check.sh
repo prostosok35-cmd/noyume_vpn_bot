@@ -32,6 +32,17 @@ if [ -z "${ALIVE_TOKEN:-}" ]; then
   exit 1
 fi
 
+# Убрать пул, собранный с включённым VPN: такие серверы на самом деле не
+# проверены сетью оператора. Проверка при этом не запускается.
+if [ "${1:-}" = "--clear-phone" ]; then
+  python "$REPO_DIR/scripts/check_alive.py" \
+    --url "$ALIVE_URL" \
+    --token "$ALIVE_TOKEN" \
+    --origin phone \
+    --clear-phone
+  exit $?
+fi
+
 command -v sing-box >/dev/null 2>&1 || {
   echo "Нет sing-box. Установите: pkg install -y sing-box"
   exit 1

@@ -1501,6 +1501,20 @@ async function saveAlive(env, data, checked, table) {
   }
 }
 
+// Стереть пул: нужно, когда прогон собрал его при включённом VPN — такие
+// «живые» серверы на самом деле не проверены сетью оператора.
+async function clearAliveTable(env, table) {
+  if (!env || !env.DB) return false;
+  const name = table === "alive_phone" ? "alive_phone" : "alive";
+  try {
+    await env.DB.prepare("DELETE FROM " + name + " WHERE id = 1").run();
+    return true;
+  } catch (e) {
+    // Таблицы ещё нет (прогонов с телефона не было) — очищать нечего.
+    return /no such table/i.test(String((e && e.message) || e));
+  }
+}
+
 async function servers(base, env) {
   // Свежий проверенный список важнее сборки «на глаз»: в нём только рабочие серверы.
   const alive = await readAlive(env);
@@ -1908,6 +1922,15 @@ export default {
       const data = parsed.data || {};
       // Принимаем только разбираемые конфиги поддерживаемых схем без локальных
       // адресов: иначе через утёкший токен можно подсунуть пользователям чужой сервер.
+      // Очистка пула с телефона. Только его: пул Actions из телефона не трогаем.
+      if (data.clear) {
+        if (String(data.origin || "") !== "phone") return json({ error: "clear only for phone pool" }, 400);
+        const cleared = await clearAliveTable(env, "alive_phone");
+        return json(
+          cleared ? { ok: true, cleared: "phone" } : { error: "storage unavailable" },
+          cleared ? 200 : 503
+        );
+      }
       const white = sanitizeServers(data.white, 300);
       const regular = sanitizeServers(data.regular, 300);
       if (!white.length && !regular.length) return json({ error: "empty" }, 400);

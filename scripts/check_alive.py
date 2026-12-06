@@ -129,19 +129,31 @@ async def prefilter(
 
 
 async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
-    """Текущий пул подписки с воркера: (белые, обычные)."""
+    """Текущий пул подписки с воркера: (белые, обычные).
+
+    Три попытки не зря: с мобильного сети один таймаут — обычное дело, а из-за
+    него прогон раньше шёл «с нуля» и не перепроверял текущую подписку.
+    """
     if not url or not token:
         return [], []
-    try:
-        timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers={"x-alive-token": token}) as response:
-                if response.status != 200:
-                    print(f"пул: HTTP {response.status}, собираем с нуля")
-                    return [], []
-                data = await response.json()
-    except Exception as exc:  # noqa: BLE001
-        print(f"пул недоступен ({type(exc).__name__}), собираем с нуля")
+    timeout = aiohttp.ClientTimeout(total=20)
+    data: dict[str, Any] | None = None
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers={"x-alive-token": token}) as response:
+                    if response.status != 200:
+                        print(f"пул: HTTP {response.status}, собираем с нуля")
+                        return [], []
+                    data = await response.json()
+            break
+        except Exception as exc:  # noqa: BLE001
+            if attempt < 2:
+                await asyncio.sleep(2 + attempt * 3)
+                continue
+            print(f"пул недоступен ({type(exc).__name__}), собираем с нуля")
+            return [], []
+    if data is None:
         return [], []
     # Без верного токена воркер отвечает 200 и сводкой {"servers": N} — без
     # списков. Раньше это выглядело как «пул пуст», и прогон зря собирал всё
@@ -156,6 +168,31 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
     regular = [uri for uri in data.get("regular", []) if isinstance(uri, str)]
     print(f"пул с воркера: белых {len(white)}, обычных {len(regular)}")
     return white, regular
+
+
+# Признаки в логе sing-box, по которым понятна настоящая причина отказа.
+REASON_HINTS = (
+    "connection refused",
+    "connection reset",
+    "i/o timeout",
+    "no route to host",
+    "network is unreachable",
+    "context canceled",
+    "handshake",
+    "certificate",
+    "EOF",
+)
+
+
+def reason_key(error: str | None) -> str:
+    """Короткая причина для счётчика: в полном тексте есть адрес и время."""
+    text = str(error or "нет ответа")
+    head = text.split(": ", 1)[0][:60]
+    low = text.lower()
+    for hint in REASON_HINTS:
+        if hint.lower() in low:
+            return f"{head} · {hint}"
+    return head
 
 
 def parse_many(uris: list[str]) -> list[dict[str, Any]]:
@@ -193,6 +230,14 @@ async def check_items(
     results = await asyncio.gather(*(one(item) for item in items))
     alive = [entry for entry in results if entry["ok"]]
     print(f"{label}: живых {len(alive)} из {len(items)}")
+    if items and not alive:
+        # «0 живых» без причины бесполезно: по одной строке видно, это сеть
+        # оператора режет всё подряд или чекер не может поднять sing-box.
+        counts: dict[str, int] = {}
+        for entry in results:
+            counts[reason_key(entry["error"])] = counts.get(reason_key(entry["error"]), 0) + 1
+        top = sorted(counts.items(), key=lambda kv: -kv[1])[:4]
+        print("  причины: " + ", ".join(f"{reason} ×{count}" for reason, count in top))
     return alive
 
 
@@ -371,9 +416,31 @@ async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
             return response.status == 200
 
 
+async def clear_phone(url: str, token: str) -> bool:
+    """Стереть пул с телефона: его могли собрать при включённом VPN."""
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            url, json={"origin": "phone", "clear": True}, headers={"x-alive-token": token}
+        ) as response:
+            body = await response.text()
+            print(f"очистка пула с телефона: HTTP {response.status} {body[:200]}")
+            return response.status == 200
+
+
 async def run(args: argparse.Namespace) -> int:
     url = args.url or os.getenv("ALIVE_URL", "")
     token = args.token or os.getenv("ALIVE_TOKEN", "")
+
+    # Только очистка, без проверки: так убирают пул, собранный через VPN.
+    if args.clear_phone:
+        if not url or not token:
+            print("не заданы ALIVE_URL / ALIVE_TOKEN")
+            return 2
+        if args.dry_run:
+            print("dry-run: очистка не отправлена")
+            return 0
+        return 0 if await clear_phone(url, token) else 1
 
     checker = Checker(args.singbox, concurrency=args.concurrency, timeout=args.timeout)
     if not checker.available:
@@ -491,6 +558,11 @@ async def run(args: argparse.Namespace) -> int:
 
     if not payload["alive"]:
         print("живых нет — оставляю прошлый список")
+        if args.origin == "phone":
+            print(
+                "если этот список собран с включённым VPN и ему нельзя верить, "
+                "уберите его: bash scripts/termux_check.sh --clear-phone"
+            )
         return 0
 
     if args.dry_run:
@@ -526,6 +598,8 @@ def main() -> int:
     parser.add_argument("--limit-regular", type=int, default=30)
     # --fresh: не брать пул, собрать всё заново (пригодится, если пул испорчен)
     parser.add_argument("--fresh", action="store_true")
+    # --clear-phone: стереть пул с телефона и выйти (прогон через VPN не считается)
+    parser.add_argument("--clear-phone", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.

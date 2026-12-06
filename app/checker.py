@@ -32,6 +32,24 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def log_tail(path: str, limit: int = 200) -> str:
+    """Последняя содержательная строка лога sing-box: она и есть причина отказа.
+
+    Без этого проверка говорит только «таймаут», и по подписке невозможно
+    понять, что случилось: оператор режет TLS, сервер умер или битый конфиг.
+    """
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()[-8000:]
+    except OSError:
+        return ""
+    for line in reversed(data.decode("utf-8", "replace").splitlines()):
+        line = line.strip()
+        if line:
+            return line[:limit]
+    return ""
+
+
 def build_config(outbound: dict[str, Any], port: int) -> dict[str, Any]:
     return {
         "log": {"level": "error", "timestamp": True},
@@ -77,42 +95,29 @@ class Checker:
             port = _free_port()
             tmpdir = tempfile.mkdtemp(prefix="sb-")
             config_path = os.path.join(tmpdir, "config.json")
+            log_path = os.path.join(tmpdir, "singbox.log")
             with open(config_path, "w", encoding="utf-8") as handle:
                 json.dump(build_config(outbound, port), handle)
 
-            proc = await asyncio.create_subprocess_exec(
-                self.binary,
-                "run",
-                "-c",
-                config_path,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+            # stderr пишем в файл: он остаётся читаемым после выхода процесса,
+            # и по нему видно настоящую причину отказа.
+            with open(log_path, "wb") as log_file:
+                proc = await asyncio.create_subprocess_exec(
+                    self.binary,
+                    "run",
+                    "-c",
+                    config_path,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=log_file,
+                )
             started = time.monotonic()
+            ok, latency, error = False, None, "прокси не поднялся"
             try:
                 # 5 с, а не 2: при concurrency 20 процессы sing-box на общем
                 # раннере стартуют заметно медленнее, и жёсткие 2 с давали
                 # ложные «прокси не поднялся» — сервер вылетал из подписки живым.
-                if not await self._wait_port(port, proc, timeout=5.0):
-                    return False, None, "прокси не поднялся"
-
-                session = await self._get_session()
-                proxy = f"http://127.0.0.1:{port}"
-                last_error = "нет ответа"
-                for url in CHECK_URLS:
-                    try:
-                        attempt = time.monotonic()
-                        async with session.get(url, proxy=proxy, allow_redirects=False) as response:
-                            await response.read()
-                            if response.status in (200, 204, 301, 302):
-                                latency = int((time.monotonic() - attempt) * 1000)
-                                return True, latency, None
-                            last_error = f"HTTP {response.status}"
-                    except asyncio.TimeoutError:
-                        last_error = "таймаут"
-                    except aiohttp.ClientError as exc:
-                        last_error = type(exc).__name__
-                return False, None, last_error
+                if await self._wait_port(port, proc, timeout=5.0):
+                    ok, latency, error = await self._probe(port)
             finally:
                 # Процесс мог завершиться сам (битый конфиг): тогда terminate() бросает
                 # ProcessLookupError, и без этой защиты падал весь цикл проверки.
@@ -131,8 +136,32 @@ class Checker:
                         await proc.wait()
                     except ProcessLookupError:
                         pass
+                if not ok:
+                    tail = log_tail(log_path)
+                    if tail:
+                        error = f"{error}: {tail}"
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 _ = started
+            return ok, latency, error
+
+    async def _probe(self, port: int) -> tuple[bool, int | None, str | None]:
+        """HTTP-запрос через локальный прокси и очередь резервных адресов."""
+        session = await self._get_session()
+        proxy = f"http://127.0.0.1:{port}"
+        last_error = "нет ответа"
+        for url in CHECK_URLS:
+            try:
+                attempt = time.monotonic()
+                async with session.get(url, proxy=proxy, allow_redirects=False) as response:
+                    await response.read()
+                    if response.status in (200, 204, 301, 302):
+                        return True, int((time.monotonic() - attempt) * 1000), None
+                    last_error = f"HTTP {response.status}"
+            except asyncio.TimeoutError:
+                last_error = "таймаут"
+            except aiohttp.ClientError as exc:
+                last_error = type(exc).__name__
+        return False, None, last_error
 
     @staticmethod
     async def _wait_port(port: int, proc: asyncio.subprocess.Process, timeout: float) -> bool:
