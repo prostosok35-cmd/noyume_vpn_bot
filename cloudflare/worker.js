@@ -415,27 +415,37 @@ async function issueForTelegram(env, account, device, label) {
   }
 }
 
-/** Отвязывает устройство: его личный ключ перестаёт работать. */
+/**
+ * Удаляет устройство из аккаунта и освобождает слот.
+ * Удалить можно любое устройство, включая текущее и основное: после удаления
+ * его ссылка перестаёт работать. Основной ключ общий с ботом, поэтому его
+ * строка в subs удаляется — при следующем открытии приложения выдастся новый.
+ */
 async function revokeDevice(env, telegramId, device) {
   if (!env || !env.DB || !device) return { ok: false, reason: "unknown" };
   try {
     await ensureSubs(env);
+
     const row = await env.DB.prepare(
-      "SELECT token FROM devices WHERE telegram_id = ? AND device = ? AND revoked = 0"
+      "SELECT token FROM devices WHERE telegram_id = ? AND device = ?"
     )
       .bind(telegramId, device)
       .first();
     if (!row) return { ok: false, reason: "unknown" };
     const owner = await env.DB.prepare("SELECT owner FROM subs WHERE token = ?").bind(row.token).first();
-    if (owner && String(owner.owner) === "tg:" + telegramId) {
-      // Основной ключ аккаунта общий с ботом — его не удаляем.
-      return { ok: false, reason: "primary" };
-    }
-    // Строку ключа не трогаем: вернуть устройство можно по той же ссылке.
-    await env.DB.prepare("UPDATE devices SET revoked = 1 WHERE telegram_id = ? AND device = ?")
+    const primary = Boolean(owner && String(owner.owner) === "tg:" + telegramId);
+
+    await env.DB.prepare("DELETE FROM devices WHERE telegram_id = ? AND device = ?")
       .bind(telegramId, device)
       .run();
-    return { ok: true };
+
+    if (primary) {
+      // Основной ключ общий с ботом: удаляем и его, чтобы старая ссылка умерла.
+      await env.DB.prepare("DELETE FROM subs WHERE token = ? AND owner = ?")
+        .bind(row.token, "tg:" + telegramId)
+        .run();
+    }
+    return { ok: true, primary };
   } catch (e) {
     return { ok: false, reason: "unknown" };
   }
@@ -733,16 +743,23 @@ transition:.22s ease;pointer-events:none;z-index:9}
     try { return new Date(ts).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }); } catch (e) { return ''; }
   }
 
-  function revoke(id, btn) {
-    btn.disabled = true;
-    fetch('/api/device/revoke', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
-      body: JSON.stringify({ device: id })
-    })
-      .then(function (res) { if (!res.ok) throw new Error('Не удалось отвязать'); return res.json(); })
-      .then(function () { toast('Устройство отвязано'); haptic('light'); load(); })
-      .catch(function (err) { btn.disabled = false; toast(String(err.message || err)); });
+  function revoke(id, btn, isCurrent) {
+    var text = isCurrent
+      ? 'Удалить это устройство? Его ссылка перестанет работать, а приложение сразу выдаст новую.'
+      : 'Удалить устройство? Его ссылка перестанет работать, слот освободится.';
+    function go() {
+      btn.disabled = true;
+      fetch('/api/device/revoke', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: JSON.stringify({ device: id })
+      })
+        .then(function (res) { if (!res.ok) throw new Error('Не удалось удалить устройство'); return res.json(); })
+        .then(function () { toast('Устройство удалено'); haptic('light'); load(); })
+        .catch(function (err) { btn.disabled = false; toast(String(err.message || err)); });
+    }
+    if (tg && tg.showConfirm) tg.showConfirm(text, function (ok) { if (ok) go(); });
+    else if (window.confirm(text)) go();
   }
 
   function renderDevices() {
@@ -774,16 +791,16 @@ transition:.22s ease;pointer-events:none;z-index:9}
       if (item.current) {
         var badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = 'СЕЙЧАС';
         row.appendChild(badge);
-      } else if (!item.primary) {
-        var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Отвязать';
-        btn.addEventListener('click', function () { revoke(item.id, btn); });
-        row.appendChild(btn);
       }
+      var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Удалить';
+      btn.addEventListener('click', function () { revoke(item.id, btn, Boolean(item.current)); });
+      row.appendChild(btn);
       list.appendChild(row);
     });
 
     $('devHint').textContent = 'Свободных слотов: ' + Math.max(0, d.limit - d.used) +
-      '. Ещё одно устройство — ' + d.price_stars + ' ⭐ на ' + d.days + ' дней (продлевается покупкой ещё раз).';
+      '. Удаление устройства освобождает слот; ссылка удалённого устройства сразу перестаёт работать.' +
+      ' Ещё одно устройство — ' + d.price_stars + ' ⭐ на ' + d.days + ' дней (продлевается покупкой ещё раз).';
   }
 
   function buy() {
@@ -814,7 +831,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
     $('loginCard').style.display = missing ? 'block' : 'none';
     if (missing) {
       $('loginText').textContent = data.account
-        ? 'Лимит устройств исчерпан. Добавьте ещё одно устройство ниже — или отвяжите старое, чтобы освободить слот.'
+        ? 'Лимит устройств исчерпан. Удалите старое устройство ниже, чтобы освободить слот, — или добавьте ещё одно за 10 ⭐.'
         : 'Ссылка выдаётся по аккаунту Telegram. Откройте приложение через бота @noyume_vpn_bot — подписка привяжется к аккаунту.';
       renderDevices();
       $('statusText').textContent = data.account ? 'нужно устройство' : 'нет входа';
@@ -1448,7 +1465,7 @@ async function handleTelegram(request, env, base, update) {
       "<b>Устройства подписки</b>\n\n" +
       "На аккаунт можно подключить " +
       limit +
-      " устройств(а). В Happ/Incy удобнее смотреть в приложении: вкладка «Устройства».\n\n" +
+      " устройств(а). Удалить ненужное устройство можно в приложении: «Аккаунт и устройства» — кнопка «Удалить» освобождает слот.\n\n" +
       "Ещё одно устройство — " +
       SLOT_STARS +
       " ⭐ Telegram на " +
