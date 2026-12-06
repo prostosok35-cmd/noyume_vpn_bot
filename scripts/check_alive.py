@@ -933,7 +933,7 @@ async def diag_site(url: str, token: str) -> int:
     try:
         timeout = aiohttp.ClientTimeout(total=25, connect=12, sock_read=12)
         async with aiohttp.ClientSession(
-            timeout=timeout, connector=site_connector()
+            timeout=timeout, connector=site_connector(), proxy=control_proxy()
         ) as session:
             async with session.get(url, headers={"x-alive-token": token}) as response:
                 status = response.status
@@ -993,6 +993,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
                 "   Проверить через VPN намеренно: --allow-vpn"
             )
             return 3
+        # Обратный случай тоже проговариваем: по логу должно быть видно, что
+        # проверка шла с сети оператора, а не «наверное, напрямую».
+        print("сеть: Termux идёт напрямую (GitHub с мобильной сети закрыт) — проверка с сети оператора")
 
     # Только досылка отложенного списка: без sing-box и без проверок.
     if args.publish_pending:
@@ -1033,6 +1036,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
             site_up = await open_site_tunnel(args, url, token)
         if not site_up:
             print("сайт недоступен — работаю с кешем, отправка отложится")
+        else:
+            proxy = control_proxy()
+            where = f"через прокси {proxy}" if proxy else "напрямую"
+            print(f"сайт: доступен {where} (проверка конфигов всё равно идёт напрямую)")
 
     # Отложенный список — первым делом: он уже проверен, терять его незачем.
     if site_up and not args.dry_run:
