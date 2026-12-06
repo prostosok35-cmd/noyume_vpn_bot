@@ -260,7 +260,19 @@ curl -s -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 
 ## Проверка конфигов в GitHub Actions
 
-`.github/workflows/check-alive.yml` раз в час (в :17 — запуски ровно в :00 GitHub
+`schedule` в GitHub с конца октября 2026 массово теряет запуски: cron правильный,
+воркфлоу активен, а событий `schedule` — ноль (это известная проблема платформы,
+а не конфигурации). Поэтому проверку запускает сам воркер: при открытии
+приложения или обновлении подписки он смотрит на `updated_at` пула и, если пул
+старше 50 минут, дёргает `workflow_dispatch` через GitHub API. Нужен секрет
+сайта `GH_DISPATCH_TOKEN` — токен GitHub (fine-grained) с правом
+**Actions: Read and write** только на этот репозиторий (Sites → Secrets). Без
+токена всё работает как раньше: пул обновляется только вручную.
+
+Ручной/внешний триггер: `GET /cron/check?force=1` с заголовком `x-alive-token` —
+его же можно повесить на любой внешний cron (cron-job.org и подобные).
+
+`.github/workflows/check-alive.yml` дополнительно раз в час (в :17 — запуски ровно в :00 GitHub
 часто выбрасывает из очереди) запускает `scripts/check_alive.py`: качает те же
 источники, поднимает `sing-box` на каждый конфиг, идёт через него HTTP-запросом
 (`cp.cloudflare.com/generate_204`) и отправляет рабочие конфиги

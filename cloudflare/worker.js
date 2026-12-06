@@ -114,6 +114,7 @@ const RATE_PER_MIN = {
   "/api/qr": 30,
   "/alive": 30,
   "/tg": 60,
+  "/cron/check": 6,
 };
 const rateHits = new Map();
 
@@ -187,6 +188,71 @@ async function readJsonLimited(request, limit) {
 /** Токен служебных операций: секрет сайта важнее константы из репозитория. */
 function aliveToken(env) {
   return (env && env.ALIVE_TOKEN) || ALIVE_TOKEN;
+}
+
+// Внешний запуск проверки конфигов. С конца октября 2026 GitHub массово
+// теряет события schedule (0 запусков при правильном cron), поэтому воркер
+// сам дёргает workflow_dispatch, когда пул устарел. Нужен секрет сайта
+// GH_DISPATCH_TOKEN — токен GitHub с правом Actions: write на этот репозиторий.
+const GH_OWNER = "prostosok35-cmd";
+const GH_REPO = "noyume_vpn_bot";
+const GH_WORKFLOW = "check-alive.yml";
+const GH_REF = "main";
+const REFRESH_EVERY_MS = 50 * 60 * 1000;
+
+let lastDispatchAttempt = 0;
+
+/** Запускает проверку в GitHub Actions. force — без суточной/часовой паузы. */
+async function dispatchCheck(env, force) {
+  const token = (env && env.GH_DISPATCH_TOKEN) || "";
+  if (!token) return { ok: false, reason: "no token" };
+  if (!env || !env.DB) return { ok: false, reason: "no db" };
+  try {
+    await ensureSubs(env);
+    const now = Date.now();
+    if (!force) {
+      if (now - lastDispatchAttempt < REFRESH_EVERY_MS) return { ok: true, skipped: true };
+      const row = await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind("dispatch_at").first();
+      if (row && now - Number(row.v) < REFRESH_EVERY_MS) return { ok: true, skipped: true };
+    }
+    lastDispatchAttempt = now;
+    // Отметку ставим до запроса: параллельные изоляты не запустят десяток прогонов.
+    await env.DB.prepare(
+      "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+    )
+      .bind("dispatch_at", String(now))
+      .run();
+    const res = await fetch(
+      "https://api.github.com/repos/" + GH_OWNER + "/" + GH_REPO + "/actions/workflows/" + GH_WORKFLOW + "/dispatches",
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "noyume-vpn-worker",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ref: GH_REF }),
+      }
+    );
+    return { ok: res.status === 204, status: res.status };
+  } catch (e) {
+    return { ok: false, reason: "network" };
+  }
+}
+
+/** Пул старше 50 минут — запускаем проверку в фоне, ответ не задерживаем. */
+async function refreshIfStale(env) {
+  if (!env || !env.DB) return;
+  try {
+    const row = await env.DB.prepare("SELECT updated_at FROM alive WHERE id = 1").first();
+    const updated = Number(row && row.updated_at) || 0;
+    if (Date.now() - updated < REFRESH_EVERY_MS) return;
+    await dispatchCheck(env, false);
+  } catch (e) {
+    /* таблицы ещё нет — просто ждём первого ручного прогона */
+  }
 }
 
 /** Случайный ключ подписки: 128 бит в hex, угадать нельзя. */
@@ -308,6 +374,7 @@ async function ensureSubs(env) {
   await env.DB.prepare(
     "CREATE INDEX IF NOT EXISTS slots_tg ON slots (telegram_id, expires_at)"
   ).run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)").run();
   schemaReady = true;
 }
 
@@ -1632,7 +1699,7 @@ function json(data, status) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
     const base = url.origin;
@@ -1685,7 +1752,19 @@ export default {
     }
 
     if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });
-    if (path === "/api/subscription") return json(await payload(request, base, env));
+
+    // Ручной/внешний триггер проверки: GET или POST с x-alive-token.
+    // force=1 — не ждать, пока пул состарится.
+    if (path === "/cron/check") {
+      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
+      return json(await dispatchCheck(env, url.searchParams.get("force") === "1"));
+    }
+
+    if (path === "/api/subscription") {
+      // Открытие приложения — повод обновить пул, если он устарел.
+      if (ctx && ctx.waitUntil) ctx.waitUntil(refreshIfStale(env));
+      return json(await payload(request, base, env));
+    }
 
     // Счёт на дополнительное устройство — только для подтверждённого аккаунта Telegram.
     if (path === "/api/buy") {
@@ -1776,6 +1855,7 @@ export default {
           headers: { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "60", ...BASE_HEADERS },
         });
       }
+      if (ctx && ctx.waitUntil) ctx.waitUntil(refreshIfStale(env));
       const state = await subState(env, sub[1]);
       if (!state.ok) {
         const text =
