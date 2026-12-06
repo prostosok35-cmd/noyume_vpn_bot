@@ -30,9 +30,9 @@ router = Router()
 
 
 def _subscription_url(settings: Settings, token: str) -> str:
-    # sub_token задан, когда подписку отдаёт внешний сервис (временный Cloudflare):
-    # тогда ключ общий для всех и не зависит от пользователя.
-    return f"{settings.subscription_base}/sub/{settings.sub_token or token}"
+    # У каждого пользователя свой неизменяемый ключ: ссылка не меняется, а список
+    # серверов внутри обновляется. Общий SUB_TOKEN больше не раздаём.
+    return f"{settings.subscription_base}/sub/{token}"
 
 
 def _status_line(db: DB) -> str:
@@ -58,11 +58,7 @@ async def start(message: Message, db: DB, settings: Settings) -> None:
     token = db.get_or_create_token(user_id)
     url = _subscription_url(settings, token)
 
-    intro = (
-        "Это единая подписка — ключ одинаковый для всех. "
-        if settings.sub_token
-        else "Это ваша персональная подписка. "
-    )
+    intro = "Это ваша личная подписка — ссылка привязана к аккаунту и не меняется. "
 
     text = (
         f"🛡 <b>{settings.profile_title}</b>\n\n"

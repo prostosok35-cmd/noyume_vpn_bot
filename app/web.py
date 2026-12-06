@@ -6,6 +6,7 @@ URL /sub/<token> не меняется никогда — меняется то�
 from __future__ import annotations
 
 import base64
+import hmac
 import io
 import logging
 from collections import Counter
@@ -97,7 +98,10 @@ def create_app(db: DB, settings: Settings) -> web.Application:
 
     async def subscription(request: web.Request) -> web.Response:
         token = request.match_info["token"]
-        if not db.token_exists(token):
+        # Личный ключ пользователя; старый общий SUB_TOKEN принимаем как запасной,
+        # чтобы уже добавленные в Happ подписки не перестали работать.
+        legacy = bool(settings.sub_token) and hmac.compare_digest(token, settings.sub_token)
+        if not legacy and not db.token_exists(token):
             raise web.HTTPNotFound(text="unknown subscription")
 
         uris = [item["uri_labeled"] for item in shared_servers(db, settings)]

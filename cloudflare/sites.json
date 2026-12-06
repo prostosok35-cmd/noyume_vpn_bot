@@ -6,6 +6,11 @@
       "name": "worker.js",
       "type": "esm",
       "path": "./worker.js"
+    },
+    {
+      "name": "qrcode.js",
+      "type": "esm",
+      "path": "./qrcode.js"
     }
   ]
 }

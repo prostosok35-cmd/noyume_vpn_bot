@@ -7,7 +7,12 @@
  * Когда появится VPS — DNS/подписка просто переедет на Python-сервис.
  */
 
-const SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
+import { qrcode } from "./qrcode.js";
+
+// Старый общий ключ. Оставлен только для совместимости: у тех, кто уже добавил
+// его в Happ, подписка продолжит работать. Новые пользователи получают личные
+// неизменяемые ссылки — они лежат в D1 (таблица subs) и не пересекаются.
+const LEGACY_SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
 // Живые конфиги присылает GitHub Actions (scripts/check_alive.py) — приватный канал,
 // ничего не публикуется в открытые файлы. Токен тот же в .github/workflows/check-alive.yml.
 const ALIVE_TOKEN = "q7w2e9r4t1y6u3i8o5p0a2s4";
@@ -48,6 +53,99 @@ const REGULAR_SOURCES = [
 const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
 
 const CORS = { "Access-Control-Allow-Origin": "*" };
+
+const SUB_TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
+
+/** Случайный ключ подписки: 128 бит в hex, угадать нельзя. */
+function newToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+  return out;
+}
+
+/**
+ * Владелец ссылки. В Telegram это id пользователя из initData: он не меняется,
+ * поэтому и ссылка остаётся той же при каждом открытии.
+ */
+function telegramOwner(request) {
+  const raw = request.headers.get("X-Telegram-Init-Data") || "";
+  if (!raw) return "";
+  try {
+    const user = JSON.parse(new URLSearchParams(raw).get("user") || "{}");
+    return user && user.id ? "tg:" + String(user.id).slice(0, 40) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/** Браузер вне Telegram: ключ устройства, который страница хранит в localStorage. */
+function deviceOwner(request) {
+  const raw = (request.headers.get("X-Device-Id") || "").trim();
+  return SUB_TOKEN_RE.test(raw) ? "dev:" + raw : "";
+}
+
+async function ensureSubs(env) {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS subs (token TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER)"
+  ).run();
+}
+
+/** Личный ключ владельца: создаётся один раз и больше не меняется. */
+async function tokenForOwner(env, owner) {
+  if (!env || !env.DB || !owner) return "";
+  try {
+    await ensureSubs(env);
+    const row = await env.DB.prepare("SELECT token FROM subs WHERE owner = ?").bind(owner).first();
+    if (row && row.token) return row.token;
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const token = newToken();
+      await env.DB.prepare(
+        "INSERT OR IGNORE INTO subs (token, owner, created_at, last_seen) VALUES (?, ?, ?, ?)"
+      )
+        .bind(token, owner, Date.now(), Date.now())
+        .run();
+      // Параллельный запрос мог создать ключ первым — читаем итог, а не свою вставку.
+      const saved = await env.DB.prepare("SELECT token FROM subs WHERE owner = ?").bind(owner).first();
+      if (saved && saved.token) return saved.token;
+    }
+    return "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/** Ключ для текущего открытия: Telegram-аккаунт или браузер. Пусто — не опознали. */
+async function personalToken(request, env) {
+  const owner = telegramOwner(request) || deviceOwner(request);
+  return owner ? tokenForOwner(env, owner) : "";
+}
+
+/** Существует ли ключ: личный из D1 или старый общий. Обновляет «последний визит». */
+async function tokenValid(env, token) {
+  if (!token) return false;
+  if (token === LEGACY_SUB_TOKEN) return true;
+  if (!env || !env.DB || !SUB_TOKEN_RE.test(token)) return false;
+  try {
+    await ensureSubs(env);
+    const row = await env.DB.prepare("SELECT 1 AS ok FROM subs WHERE token = ?").bind(token).first();
+    if (!row) return false;
+    await env.DB.prepare("UPDATE subs SET last_seen = ? WHERE token = ?").bind(Date.now(), token).run();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** QR рисуем сами (MIT qrcode-generator), чтобы личная ссылка не уходила сторонним сервисам. */
+function qrSvg(text) {
+  const qr = qrcode(0, "M");
+  qr.addData(text);
+  qr.make();
+  return qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
+}
 
 const HTML = `<!doctype html>
 <html lang="ru">
@@ -129,7 +227,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
 <div class="pill"><span class="dot" id="statusDot"></span><span id="statusText">загрузка…</span></div>
 </header>
 <section class="card">
-<div class="label">Ваш ключ подписки</div>
+<div class="label">Ваша личная ссылка</div>
 <div class="key">
 <div class="key-text" id="subUrl">…</div>
 <button class="icon-btn" id="copyBtn" title="Скопировать">⧉</button>
@@ -139,7 +237,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
 <a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
 <a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
 </div>
-<div class="hint">Ключ не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
+<div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
 <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
 </section>
 <section class="stats">
@@ -157,7 +255,23 @@ transition:.22s ease;pointer-events:none;z-index:9}
   var tg = window.Telegram && window.Telegram.WebApp;
   if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor('#080c24'); tg.setBackgroundColor && tg.setBackgroundColor('#080c24'); } catch (e) {} }
   var initData = tg ? tg.initData || '' : '';
-  var headers = initData ? { 'X-Telegram-Init-Data': initData } : {};
+  // Вне Telegram (в браузере) ключ ссылки привязан к этому устройству.
+  var deviceId = (function () {
+    try {
+      var key = 'noyume-device';
+      var value = localStorage.getItem(key);
+      if (!value) {
+        var bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        value = Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+        localStorage.setItem(key, value);
+      }
+      return value;
+    } catch (e) { return ''; }
+  })();
+  var headers = {};
+  if (initData) headers['X-Telegram-Init-Data'] = initData;
+  if (deviceId) headers['X-Device-Id'] = deviceId;
   var data = null;
 
   function $(id) { return document.getElementById(id); }
@@ -170,6 +284,7 @@ transition:.22s ease;pointer-events:none;z-index:9}
   function render() {
     if (!data) return;
     $('subUrl').textContent = data.subscription_url;
+    $('subUrl').title = data.personal ? 'Личная ссылка — не меняется' : 'Откройте приложение из Telegram, чтобы получить личную ссылку';
     $('happBtn').href = data.happ;
     $('incyBtn').href = data.incy;
 
@@ -240,7 +355,8 @@ transition:.22s ease;pointer-events:none;z-index:9}
   $('qrBtn').addEventListener('click', function () {
     var wrap = $('qrWrap');
     if (wrap.classList.contains('open')) { wrap.classList.remove('open'); return; }
-    fetch('/api/qr', { headers: headers, cache: 'no-store' })
+    if (!data) return;
+    fetch('/api/qr?token=' + encodeURIComponent(data.token || ''), { cache: 'no-store' })
       .then(function (res) { if (!res.ok) throw new Error('qr'); return res.blob(); })
       .then(function (blob) { $('qrImage').src = URL.createObjectURL(blob); wrap.classList.add('open'); haptic('light'); })
       .catch(function () { toast('QR недоступен'); });
@@ -580,12 +696,17 @@ function buildSubscription(items) {
   return lines.join("\n") + "\n";
 }
 
-async function payload(base, env) {
+async function payload(request, base, env) {
   const items = await servers(base, env);
-  const url = base + "/sub/" + SUB_TOKEN;
+  // Свой ключ — если узнали пользователя; иначе старый общий, чтобы ничего не сломалось.
+  const personal = await personalToken(request, env);
+  const token = personal || LEGACY_SUB_TOKEN;
+  const url = base + "/sub/" + token;
   return {
     title: PROFILE_TITLE,
     subscription_url: url,
+    token: token,
+    personal: Boolean(personal),
     happ: "happ://add/" + url,
     incy: "incy://add/" + url,
     demo: false,
@@ -610,13 +731,6 @@ function json(data, status) {
   });
 }
 
-function qrImage(base) {
-  const target =
-    "https://api.qrserver.com/v1/create-qr-code/?size=600x600&margin=8&data=" +
-    encodeURIComponent(base + "/sub/" + SUB_TOKEN);
-  return fetch(target, { cf: { cacheTtl: 86400, cacheEverything: true } });
-}
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -632,7 +746,7 @@ export default {
     }
 
     if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });
-    if (path === "/api/subscription") return json(await payload(base, env));
+    if (path === "/api/subscription") return json(await payload(request, base, env));
 
     // Приём проверенного списка из GitHub Actions и его состояние.
     if (path === "/alive") {
@@ -681,11 +795,11 @@ export default {
     }
 
     if (path === "/api/qr") {
+      const qrToken = url.searchParams.get("token") || LEGACY_SUB_TOKEN;
+      if (!(await tokenValid(env, qrToken))) return json({ error: "unknown subscription" }, 404);
       try {
-        const res = await qrImage(base);
-        if (!res.ok) return json({ error: "qr unavailable" }, 502);
-        return new Response(res.body, {
-          headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400", ...CORS },
+        return new Response(qrSvg(base + "/sub/" + qrToken), {
+          headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store", ...CORS },
         });
       } catch (e) {
         return json({ error: "qr unavailable" }, 502);
@@ -694,7 +808,7 @@ export default {
 
     const sub = path.match(/^\/sub\/([^/]+)$/);
     if (sub) {
-      if (sub[1] !== SUB_TOKEN) {
+      if (!(await tokenValid(env, sub[1]))) {
         return new Response("unknown subscription", { status: 404, headers: { "Content-Type": "text/plain" } });
       }
       const items = await servers(base, env);
