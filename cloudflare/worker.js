@@ -17,7 +17,10 @@ const LEGACY_SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
 // ничего не публикуется в открытые файлы. Токен тот же в .github/workflows/check-alive.yml.
 const ALIVE_TOKEN = "q7w2e9r4t1y6u3i8o5p0a2s4";
 // Если Actions молчит дольше этого срока — собираем список из источников, как раньше.
-const ALIVE_TTL_HOURS = 5;
+// Проверенный Actions список живёт 3 суток. Даже подуставший проверенный пул
+// лучше свалки непроверенных конфигов: задержка или отказ Actions не должны
+// подменять рабочие серверы случайными. Сборка «на глаз» — только если данных нет.
+const ALIVE_TTL_HOURS = 72;
 const PROFILE_TITLE = "Noyume VPN";
 // Кнопка поддержки в карточке подписки (Happ/Incy): ссылка на Telegram
 // показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
