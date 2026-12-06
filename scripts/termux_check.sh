@@ -19,7 +19,15 @@
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
 #   bash scripts/termux_check.sh --publish # дослать отложенный список (сеть пропадала)
 #   bash scripts/termux_check.sh --check   # 15 секунд: доходит ли телефон до сайта
-#   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN)
+#   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN или NOYUME_PROXY)
+#
+# VPN на телефоне можно не выключать. Включите в VPN-клиенте раздельное
+# туннелирование (App bypass / Routing) и исключите Termux: весь телефон
+# останется под VPN, а Termux пойдёт напрямую через оператора — именно этого
+# требует проверка. Чтобы сайт и обновление кода при этом всё равно шли через
+# VPN, укажите HTTP-порт клиента (v2rayNG — 10809, Hiddify — 12334):
+#   export NOYUME_PROXY=http://127.0.0.1:10809
+# Проверка конфигов через этот прокси не идёт никогда.
 #
 # Телефон и GitHub Actions работают параллельно: пул с телефона пишется
 # в отдельную таблицу и в подписке идёт первым, результаты Actions — запасом.
@@ -39,8 +47,14 @@ INTERVAL="${INTERVAL:-1800}"
 # две минуты и всё равно падало. Кандидатов и пул телефон теперь берёт с сайта,
 # поэтому проверка работает и без GitHub; код обновляется редко и с VPN.
 if [ "${1:-}" = "--update" ]; then
-  echo "Обновляю код из GitHub — нужен VPN, без него github.com не открывается."
-  git -C "$REPO_DIR" pull --ff-only
+  # git умеет и socks5h://, поэтому прокси подходит любой.
+  if [ -n "${NOYUME_PROXY:-}" ]; then
+    echo "Обновляю код из GitHub через $NOYUME_PROXY"
+    git -C "$REPO_DIR" -c "http.proxy=$NOYUME_PROXY" pull --ff-only
+  else
+    echo "Обновляю код из GitHub — без прокси нужен VPN."
+    git -C "$REPO_DIR" pull --ff-only
+  fi
   exit $?
 fi
 
@@ -97,27 +111,15 @@ python -c "import aiohttp" 2>/dev/null || {
 # Не даём Android усыпить процесс и оборвать проверку.
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 
-# Включённый VPN ломает саму суть проверки: трафик уходит через зарубежный
-# выход, и «живыми» оказываются серверы, которые ваш оператор не пропускает.
-# Один такой прогон уже попал в пул, поэтому проверяем интерфейсы.
-vpn_interface() {
-  local p n
-  for p in /sys/class/net/*; do
-    n="${p##*/}"
-    case "$n" in
-      tun*|tap*|wg*|tailscale*|ipsec*|xfrm*) echo "$n"; return 0 ;;
-    esac
-  done
-  return 1
-}
-
 run_once() {
   echo "=== $(date '+%Y-%m-%d %H:%M:%S') проверка с телефона ==="
-  if vpn_if="$(vpn_interface)" && [ "${ALLOW_VPN:-0}" != "1" ]; then
-    echo "!! на телефоне включён VPN ($vpn_if): проверка пошла бы через него," >&2
-    echo "   а не через сеть оператора. Выключите VPN и повторите запуск." >&2
-    echo "   Проверить через VPN намеренно: ALLOW_VPN=1 bash $0" >&2
-    return 1
+  # Про VPN решает сам чекер: наличие tun-интерфейса ничего не говорит (при
+  # раздельном туннелировании он есть, а трафик Termux идёт напрямую). Он смотрит,
+  # доходит ли Termux до адресов, закрытых с мобильной сети, и отказывается
+  # считать результаты, если да. ALLOW_VPN=1 — проверить через VPN намеренно.
+  allow=()
+  if [ "${ALLOW_VPN:-0}" = "1" ]; then
+    allow+=(--allow-vpn)
   fi
   # Меньше параллельных проверок, чем на сервере: телефон не выдержит 20 sing-box.
   python "$REPO_DIR/scripts/check_alive.py" \
@@ -132,7 +134,8 @@ run_once() {
     --max-checks-white 300 \
     --max-checks-regular 60 \
     --limit-white 80 \
-    --limit-regular 20 || echo "прогон завершился с ошибкой — пул не тронут"
+    --limit-regular 20 \
+    "${allow[@]}" || echo "прогон завершился с ошибкой — пул не тронут"
 }
 
 if [ "${1:-}" = "--loop" ]; then

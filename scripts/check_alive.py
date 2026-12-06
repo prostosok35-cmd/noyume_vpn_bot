@@ -165,6 +165,30 @@ async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore
                     pass
 
 
+# Узлы, которые с мобильной сети РФ закрыты целиком. Если Termux до них
+# дотянулся, его трафик уходит не через оператора, а через VPN-туннель.
+EGRESS_PROBES = (("raw.githubusercontent.com", 443), ("github.com", 443))
+
+
+async def egress_via_vpn() -> str:
+    """Узел-признак VPN или пустая строка, если Termux идёт напрямую.
+
+    Смотреть на наличие `tun*` в /sys/class/net нельзя: при раздельном
+    туннелировании (Termux исключён из VPN-клиента) интерфейс на телефоне есть,
+    а трафик Termux всё равно выходит через вышку оператора. Поэтому проверяем
+    сам факт: эти адреса с мобильной сети закрыты, значит ответ на них означает,
+    что запросы завернулись в туннель.
+    """
+    sem = asyncio.Semaphore(2)
+    results = await asyncio.gather(
+        *(tcp_alive(host, port, 6.0, sem) for host, port in EGRESS_PROBES)
+    )
+    for (host, _port), ok in zip(EGRESS_PROBES, results):
+        if ok:
+            return host
+    return ""
+
+
 async def prefilter(
     items: list[dict[str, Any]], concurrency: int, timeout: float, label: str
 ) -> list[dict[str, Any]]:
@@ -218,7 +242,7 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
     for attempt in range(3):
         try:
             async with aiohttp.ClientSession(
-                timeout=timeout, connector=site_connector(), proxy=SITE_PROXY
+                timeout=timeout, connector=site_connector(), proxy=control_proxy()
             ) as session:
                 async with session.get(url, headers={"x-alive-token": token}) as response:
                     if response.status != 200:
@@ -389,6 +413,16 @@ def site_connector() -> aiohttp.TCPConnector:
 # до сайта закрыт: для мобильной сети это обычное дело — адреса Cloudflare
 # (104.21.x, 172.67.x) не открываются по TCP вовсе.
 SITE_PROXY: str | None = None
+# Прокси «пульта»: сайт, кандидаты, публикация. Это локальный порт VPN-клиента
+# на телефоне (--site-proxy), когда Termux выведен из VPN раздельным
+# туннелированием. Проверка конфигов через него не идёт никогда: иначе она
+# показывала бы серверы, которые оператор не пропускает.
+CONTROL_PROXY: str | None = None
+
+
+def control_proxy() -> str | None:
+    """Через что ходить на сайт: свой туннель важнее внешнего прокси."""
+    return SITE_PROXY or CONTROL_PROXY
 _TUNNEL: tuple[asyncio.subprocess.Process, str] | None = None
 
 
@@ -467,7 +501,7 @@ async def site_reachable(url: str, token: str) -> bool:
     try:
         timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=15)
         async with aiohttp.ClientSession(
-            timeout=timeout, connector=site_connector(), proxy=SITE_PROXY
+            timeout=timeout, connector=site_connector(), proxy=control_proxy()
         ) as session:
             async with session.get(url, headers={"x-alive-token": token}) as response:
                 await response.read()
@@ -736,7 +770,7 @@ async def post_json(
     for attempt in range(3):
         try:
             async with aiohttp.ClientSession(
-                timeout=timeout, connector=site_connector(), proxy=SITE_PROXY
+                timeout=timeout, connector=site_connector(), proxy=control_proxy()
             ) as session:
                 async with session.post(
                     url, json=payload, headers={"x-alive-token": token}
@@ -920,12 +954,45 @@ async def run(args: argparse.Namespace) -> int:
 
 
 async def _run_inner(args: argparse.Namespace) -> int:
+    global CONTROL_PROXY
     url = args.url or os.getenv("ALIVE_URL", "")
     token = args.token or os.getenv("ALIVE_TOKEN", "")
+
+    # Прокси только для пульта: сайт, кандидаты, публикация. Проверка конфигов
+    # идёт напрямую всегда — в этом весь смысл проверки с этой SIM.
+    if args.site_proxy:
+        if args.site_proxy.startswith("socks"):
+            print(
+                "--site-proxy: aiohttp умеет только HTTP-прокси. Возьмите HTTP "
+                "(mixed) порт клиента: v2rayNG — 10809, Hiddify — 12334."
+            )
+            return 2
+        CONTROL_PROXY = args.site_proxy
 
     # Быстрая диагностика сети: доходит ли телефон до самого сайта.
     if args.check_site:
         return await diag_site(url, token)
+
+
+    # Защита от «проверки через VPN». Включённый VPN заворачивает трафик Termux,
+    # и в пул попадают серверы, которые оператор не пропускает. Выключать VPN
+    # не нужно: если VPN-клиент умеет раздельное туннелирование и Termux из него
+    # исключён, запросы идут напрямую и эта проверка проходит.
+    if not (args.publish_pending or args.clear_phone) and not args.allow_vpn:
+        via = await egress_via_vpn()
+        if via:
+            print(
+                f"!! Termux вышел в сеть через VPN (открылся {via}, а с мобильной "
+                "сети он закрыт).\n"
+                "   Такая проверка говорит про VPN, а не про вашего оператора.\n"
+                "   Как проверять честно, не выключая VPN: в настройках клиента "
+                "(Happ / Hiddify / v2rayNG / Clash) включите раздельное "
+                "туннелирование и исключите Termux — остальной телефон останется "
+                "под VPN, а Termux пойдёт напрямую. Для сайта и обновлений "
+                "передайте HTTP-порт клиента: --site-proxy http://127.0.0.1:10809.\n"
+                "   Проверить через VPN намеренно: --allow-vpn"
+            )
+            return 3
 
     # Только досылка отложенного списка: без sing-box и без проверок.
     if args.publish_pending:
@@ -1012,7 +1079,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout,
             connector=site_connector(),
-            proxy=SITE_PROXY,
+            proxy=control_proxy(),
             headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, source = await candidate_uris(
@@ -1053,7 +1120,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout,
             connector=site_connector(),
-            proxy=SITE_PROXY,
+            proxy=control_proxy(),
             headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"},
         ) as session:
             uris, _ = await candidate_uris(
@@ -1174,6 +1241,10 @@ def main() -> int:
     parser.add_argument("--check-site", action="store_true")
     # --no-tunnel: не поднимать прокси через конфиг, когда сайт режется по IP
     parser.add_argument("--no-tunnel", action="store_true")
+    # --site-proxy: HTTP-порт VPN-клиента для сайта и источников (не для проверки!)
+    parser.add_argument("--site-proxy", default=os.getenv("NOYUME_PROXY", ""))
+    # --allow-vpn: намеренно проверять через VPN, хотя это не сеть оператора
+    parser.add_argument("--allow-vpn", action="store_true")
     parser.add_argument("--tunnel-tries", type=int, default=16)
     parser.add_argument("--tunnel-pool", type=int, default=120)
     parser.add_argument("--dry-run", action="store_true")
