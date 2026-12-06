@@ -728,6 +728,87 @@ async function payload(request, base, env) {
   };
 }
 
+/**
+ * Telegram-бот без сервера: Telegram присылает апдейты сюда (webhook), а мы
+ * отвечаем тем же ключом из D1, что и мини-приложение, — ссылка одна и та же.
+ */
+async function tgApi(env, method, body) {
+  if (!env || !env.BOT_TOKEN) return null;
+  try {
+    const res = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return await res.json();
+  } catch (e) {
+    return null;
+  }
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function startText(base, token) {
+  return (
+    "<b>Noyume VPN</b>\n\n" +
+    "Ваша личная подписка — одна постоянная ссылка:\n" +
+    "<code>" + escapeHtml(base + "/sub/" + token) + "</code>\n\n" +
+    "Добавьте её в Happ или Incy: серверы обновляются автоматически."
+  );
+}
+
+async function handleTelegram(request, env, base) {
+  const secret = (env && env.TG_WEBHOOK_SECRET) || "";
+  if (!secret) return new Response("webhook disabled", { status: 404 });
+  if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret) {
+    return new Response("forbidden", { status: 403 });
+  }
+
+  let update;
+  try {
+    update = await request.json();
+  } catch (e) {
+    return new Response("ok");
+  }
+
+  const msg = (update && (update.message || update.edited_message)) || null;
+  if (!msg || !msg.chat || msg.chat.type !== "private" || !msg.text) return new Response("ok");
+
+  const chatId = msg.chat.id;
+  const command = String(msg.text).trim().split(/[\s@]/)[0].toLowerCase();
+  const known = command === "/start" || command === "/help" || command === "/link" || command === "/app";
+  const token = await tokenForOwner(env, "tg:" + String(chatId));
+
+  if (!token) {
+    await tgApi(env, "sendMessage", {
+      chat_id: chatId,
+      text: "Сервис временно недоступен, попробуйте через пару минут.",
+    });
+    return new Response("ok");
+  }
+
+  const reply = {
+    chat_id: chatId,
+    text: known ? startText(base, token) : "Напишите /start — пришлю вашу личную ссылку.",
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+  };
+  const keyboard = { inline_keyboard: [[{ text: "Открыть приложение", web_app: { url: base + "/" } }]] };
+
+  let sent = await tgApi(env, "sendMessage", { ...reply, reply_markup: keyboard });
+  if (!sent || !sent.ok) {
+    // web_app-кнопка требует https и настроек мини-приложения — без неё шлём обычную ссылку.
+    sent = await tgApi(env, "sendMessage", {
+      ...reply,
+      reply_markup: { inline_keyboard: [[{ text: "Открыть приложение", url: base + "/" }]] },
+    });
+  }
+  if (!sent || !sent.ok) await tgApi(env, "sendMessage", reply);
+  return new Response("ok");
+}
+
 function json(data, status) {
   return new Response(JSON.stringify(data), {
     status: status || 200,
@@ -747,6 +828,11 @@ export default {
       return new Response(HTML, {
         headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...CORS },
       });
+    }
+
+    if (path === "/tg" || path === "/tg/webhook") {
+      if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
+      return handleTelegram(request, env, base);
     }
 
     if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });

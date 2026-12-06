@@ -165,6 +165,30 @@ python scripts/selftest.py --limit 5 --live 3  # плюс реальное по�
 Боту для Python-режима достаточно `PUBLIC_BASE_URL`: ссылки он выдаёт
 из своей базы (`users.token`), по одной на аккаунт.
 
+### Бот без сервера (webhook в Worker)
+
+Если VPS нет, того же бота принимает воркер: Telegram присылает апдейты
+на `POST /tg`, а воркер отвечает тем же ключом из D1, что и мини-приложение.
+`/start` и `/help` присылают личную ссылку и кнопку приложения.
+
+Нужны два секрета сайта (Sites → Secrets):
+
+- `BOT_TOKEN` — токен от @BotFather;
+- `TG_WEBHOOK_SECRET` — любая случайная строка `[A-Za-z0-9_-]`; по ней
+  воркер отличает запросы Telegram от чужих.
+
+После деплоя webhook ставится один раз:
+
+```bash
+curl -s -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
+  -d "url=https://<адрес>/tg" -d "secret_token=<TG_WEBHOOK_SECRET>" \
+  -d 'allowed_updates=["message"]'
+```
+
+Проверить: `getWebhookInfo` (должно быть `pending_update_count: 0`) и `/start`
+в боте. Если позже запустите Python-бота на сервере, сначала удалите webhook
+(`deleteWebhook`), иначе Telegram не отдаст апдейты поллингу.
+
 ## Проверка конфигов в GitHub Actions
 
 `.github/workflows/check-alive.yml` раз в 3 часа запускает `scripts/check_alive.py`:
