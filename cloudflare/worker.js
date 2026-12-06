@@ -1358,12 +1358,23 @@ async function collect() {
 
 /** Пул из одной таблицы: alive — проверено в Actions, alive_phone — с телефона. */
 async function readAliveTable(env, table) {
-  const row = await env.DB.prepare(
-    "SELECT data, updated_at, checked FROM " + table + " WHERE id = 1"
-  ).first();
+  let row;
+  try {
+    row = await env.DB.prepare(
+      "SELECT data, updated_at, checked FROM " + table + " WHERE id = 1"
+    ).first();
+  } catch (e) {
+    // Таблицы ещё нет (первый прогон с телефона) — это не повод терять второй пул.
+    return null;
+  }
   if (!row || !row.data) return null;
   if (Date.now() - Number(row.updated_at) > ALIVE_TTL_HOURS * 3600 * 1000) return null;
-  const data = JSON.parse(row.data);
+  let data;
+  try {
+    data = JSON.parse(row.data);
+  } catch (e) {
+    return null;
+  }
   const items = [];
   for (const uri of data.white || []) {
     const item = endpointOf(uri);
