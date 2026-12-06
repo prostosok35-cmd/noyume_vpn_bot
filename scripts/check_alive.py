@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Проверка конфигов настоящим трафиком и публикация живых в подписку.
 
-Логика та же, что у Python-сервиса (app/updater.py + app/checker.py), но без базы:
-скачали источники → разобрали → подняли sing-box на каждый конфиг → отправили
-живые на Worker (POST /alive), откуда их берёт подписка Happ/Incy.
+Схема с постоянным пулом, а не «пересобрать всё заново»:
 
-Репозиторий приватный, поэтому список никуда не публикуется: он уходит только
-на свой воркер по токену и лежит там в базе.
+1. Забираем у воркера текущий пул (то, что сейчас в подписке).
+2. Проверяем серверы пула; выжившие остаются на своих местах и в том же порядке,
+   упавшие (после повторной попытки) вылетают.
+3. Только недостающее до лимита добираем из источников и проверяем.
+4. Публикуем пул + добор.
+
+Поэтому клиент не видит «всё новое» каждый цикл: у старых серверов текст
+конфига не меняется → хеш в имени тоже → Happ не переписывает запись.
 
 Локальный прогон без отправки:
-    python scripts/check_alive.py --limit-white 15 --limit-regular 5 --dry-run
+    python scripts/check_alive.py --fresh --dry-run --limit-white 10 --limit-regular 5
 """
 
 from __future__ import annotations
@@ -65,26 +69,54 @@ async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
     return uris
 
 
-async def collect(
-    session: aiohttp.ClientSession, sources: tuple[str, ...], limit: int
+async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
+    """Текущий пул подписки с воркера: (белые, обычные)."""
+    if not url or not token:
+        return [], []
+    try:
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers={"x-alive-token": token}) as response:
+                if response.status != 200:
+                    print(f"пул: HTTP {response.status}, собираем с нуля")
+                    return [], []
+                data = await response.json()
+    except Exception as exc:  # noqa: BLE001
+        print(f"пул недоступен ({type(exc).__name__}), собираем с нуля")
+        return [], []
+    white = [uri for uri in data.get("white", []) if isinstance(uri, str)]
+    regular = [uri for uri in data.get("regular", []) if isinstance(uri, str)]
+    print(f"пул с воркера: белых {len(white)}, обычных {len(regular)}")
+    return white, regular
+
+
+def parse_many(uris: list[str]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for uri in uris:
+        item = parse_uri(uri)
+        if item:
+            items.append(item)
+    return items
+
+
+async def check_items(
+    checker: Checker, items: list[dict[str, Any]], label: str, retry: bool = False
 ) -> list[dict[str, Any]]:
-    """Разбирает источники и оставляет по одному конфигу на хост."""
-    bodies = await asyncio.gather(*(fetch_uris(session, url) for url in sources))
-    seen: set[str] = set()
-    parsed: list[dict[str, Any]] = []
-    for uris in bodies:
-        for uri in uris:
-            item = parse_uri(uri)
-            if not item:
-                continue
-            host = str(item["host"]).lower()
-            if host in seen:
-                continue
-            seen.add(host)
-            parsed.append(item)
-            if len(parsed) >= limit:
-                return parsed
-    return parsed
+    """Проверяет конфиги и возвращает живые в исходном порядке.
+
+    retry — для пула: один сбой не повод выкидывать сервер, который уже работал.
+    """
+
+    async def one(item: dict[str, Any]) -> dict[str, Any]:
+        ok, latency, error = await checker.check(item["outbound"])
+        if not ok and retry:
+            ok, latency, error = await checker.check(item["outbound"])
+        return {"ok": ok, "latency": latency, "error": error, "parsed": item}
+
+    results = await asyncio.gather(*(one(item) for item in items))
+    alive = [entry for entry in results if entry["ok"]]
+    print(f"{label}: живых {len(alive)} из {len(items)}")
+    return alive
 
 
 def order_key(entry: dict[str, Any]) -> tuple[int, int, int]:
@@ -94,18 +126,29 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int]:
     return (0 if item["port"] == 443 else 2, udp, entry["latency"] or 99999)
 
 
-async def check_all(
-    checker: Checker, items: list[dict[str, Any]], label: str
+async def collect_new(
+    session: aiohttp.ClientSession,
+    sources: tuple[str, ...],
+    limit: int,
+    skip_hosts: set[str],
 ) -> list[dict[str, Any]]:
-    async def one(item: dict[str, Any]) -> dict[str, Any]:
-        ok, latency, error = await checker.check(item["outbound"])
-        return {"ok": ok, "latency": latency, "error": error, "parsed": item}
-
-    results = await asyncio.gather(*(one(item) for item in items))
-    alive = [entry for entry in results if entry["ok"]]
-    alive.sort(key=order_key)
-    print(f"{label}: живых {len(alive)} из {len(items)}")
-    return alive
+    """Кандидаты из источников, которых нет в пуле (по хосту)."""
+    bodies = await asyncio.gather(*(fetch_uris(session, url) for url in sources))
+    seen: set[str] = set()
+    parsed: list[dict[str, Any]] = []
+    for uris in bodies:
+        for uri in uris:
+            item = parse_uri(uri)
+            if not item:
+                continue
+            host = str(item["host"]).lower()
+            if host in skip_hosts or host in seen:
+                continue
+            seen.add(host)
+            parsed.append(item)
+            if len(parsed) >= limit:
+                return parsed
+    return parsed
 
 
 async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
@@ -118,37 +161,73 @@ async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
 
 
 async def run(args: argparse.Namespace) -> int:
+    url = args.url or os.getenv("ALIVE_URL", "")
+    token = args.token or os.getenv("ALIVE_TOKEN", "")
+
     checker = Checker(args.singbox, concurrency=args.concurrency, timeout=args.timeout)
     if not checker.available:
         print(f"sing-box не найден: {args.singbox}")
         return 2
 
     started = time.monotonic()
-    timeout = aiohttp.ClientTimeout(total=60, sock_read=40)
-    async with aiohttp.ClientSession(
-        timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
-    ) as session:
-        white = await collect(session, WHITELIST_SOURCES, args.candidates_white)
-        regular = await collect(session, REGULAR_SOURCES, args.candidates_regular)
+    white_alive: list[dict[str, Any]] = []
+    regular_alive: list[dict[str, Any]] = []
+    pool_hosts: set[str] = set()
 
-    if not white and not regular:
-        print("ни одного конфига из источников — оставляю прошлый список")
-        return 0
+    # Шаг 1: текущий пул — его серверы идут первыми и в прежнем порядке.
+    if not args.fresh:
+        pool_white, pool_regular = await fetch_pool(url, token)
+        pool_items = parse_many(pool_white)
+        pool_hosts = {str(item["host"]).lower() for item in pool_items + parse_many(pool_regular)}
+        pool_checked = await check_items(checker, pool_items, "пул · белые", retry=True)
+        white_alive = pool_checked
+        regular_alive = await check_items(checker, parse_many(pool_regular), "пул · обычные", retry=True)
 
-    white_alive = (await check_all(checker, white, "белые"))[: args.limit_white]
-    regular_alive = (await check_all(checker, regular, "обычные"))[: args.limit_regular]
+    # Шаг 2: добираем недостающее из источников.
+    need_white = max(0, args.limit_white - len(white_alive))
+    need_regular = max(0, args.limit_regular - len(regular_alive))
+    checked = len(white_alive) + len(regular_alive)
+    print(f"не хватает: белых {need_white}, обычных {need_regular}")
+
+    if need_white or need_regular:
+        timeout = aiohttp.ClientTimeout(total=60, sock_read=40)
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
+        ) as session:
+            new_white = (
+                await collect_new(
+                    session, WHITELIST_SOURCES, max(need_white * 2, args.min_candidates), pool_hosts
+                )
+                if need_white
+                else []
+            )
+            new_regular = (
+                await collect_new(
+                    session, REGULAR_SOURCES, max(need_regular * 2, args.min_candidates), pool_hosts
+                )
+                if need_regular
+                else []
+            )
+
+        checked += len(new_white) + len(new_regular)
+        fresh_white = await check_items(checker, new_white, "новые · белые")
+        fresh_regular = await check_items(checker, new_regular, "новые · обычные")
+        fresh_white.sort(key=order_key)
+        fresh_regular.sort(key=order_key)
+        white_alive += fresh_white[:need_white]
+        regular_alive += fresh_regular[:need_regular]
+
     await checker.close()
 
-    checked = len(white) + len(regular)
     payload = {
-        "white": [entry["parsed"]["uri"] for entry in white_alive],
-        "regular": [entry["parsed"]["uri"] for entry in regular_alive],
+        "white": [entry["parsed"]["uri"] for entry in white_alive[: args.limit_white]],
+        "regular": [entry["parsed"]["uri"] for entry in regular_alive[: args.limit_regular]],
         "checked": checked,
-        "alive": len(white_alive) + len(regular_alive),
+        "alive": min(len(white_alive), args.limit_white) + min(len(regular_alive), args.limit_regular),
     }
     print(
         f"итог: проверено {checked} за {int(time.monotonic() - started)} с, "
-        f"рабочих {payload['alive']}"
+        f"в подписке {payload['alive']} (пул + добор)"
     )
 
     if not payload["alive"]:
@@ -156,13 +235,9 @@ async def run(args: argparse.Namespace) -> int:
         return 0
 
     if args.dry_run:
-        for entry in white_alive[:5] + regular_alive[:5]:
-            print("  жив:", entry["parsed"]["uri"][:80])
         print("dry-run: ничего не отправлено")
         return 0
 
-    url = args.url or os.getenv("ALIVE_URL", "")
-    token = args.token or os.getenv("ALIVE_TOKEN", "")
     if not url or not token:
         print("не заданы ALIVE_URL / ALIVE_TOKEN")
         return 2
@@ -176,10 +251,11 @@ def main() -> int:
     parser.add_argument("--token", default="")
     parser.add_argument("--concurrency", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=6.0)
-    parser.add_argument("--candidates-white", type=int, default=200)
-    parser.add_argument("--candidates-regular", type=int, default=80)
+    parser.add_argument("--min-candidates", type=int, default=40)
     parser.add_argument("--limit-white", type=int, default=120)
     parser.add_argument("--limit-regular", type=int, default=30)
+    # --fresh: не брать пул, собрать всё заново (пригодится, если пул испорчен)
+    parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return asyncio.run(run(parser.parse_args()))
 

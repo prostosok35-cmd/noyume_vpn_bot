@@ -483,6 +483,24 @@ async function readAlive(env) {
   }
 }
 
+async function readAlivePool(env) {
+  if (!env || !env.DB) return null;
+  try {
+    const row = await env.DB.prepare("SELECT data, updated_at, checked FROM alive WHERE id = 1").first();
+    if (!row || !row.data) return null;
+    const data = JSON.parse(row.data);
+    return {
+      ok: true,
+      white: Array.isArray(data.white) ? data.white : [],
+      regular: Array.isArray(data.regular) ? data.regular : [],
+      checked: Number(row.checked) || 0,
+      updated_at: new Date(Number(row.updated_at)).toISOString(),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
 async function saveAlive(env, data, checked) {
   if (!env || !env.DB) return false;
   try {
@@ -617,6 +635,12 @@ export default {
     // Приём проверенного списка из GitHub Actions и его состояние.
     if (path === "/alive") {
       if (request.method === "GET") {
+        // С токеном отдаём сам пул: по нему Actions перепроверяет старые серверы,
+        // прежде чем добирать новые (так список не прыгает).
+        if (request.headers.get("x-alive-token") === ALIVE_TOKEN) {
+          const pool = await readAlivePool(env);
+          return json(pool || { ok: false, reason: "пул пуст" });
+        }
         const alive = await readAlive(env);
         return json(
           alive
