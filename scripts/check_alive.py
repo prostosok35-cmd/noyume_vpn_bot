@@ -47,6 +47,8 @@ WHITELIST_SOURCES = (
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
     "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
     "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
+    # Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
+    IGARECK + "BLACK_VLESS_RUS_mobile.txt",
 )
 REGULAR_SOURCES = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
@@ -58,14 +60,18 @@ UDP_SCHEMES = ("hysteria2", "hy2", "tuic")
 # держим на 443/80 и классике Cloudflare (2053/2083/2087/2096) + 8443, только TCP.
 # Нестандартные порты — запас: в порядке они идут последними.
 MOBILE_PORTS = (443, 80, 8443, 2053, 2083, 2087, 2096)
-# SNI популярных у операторов сайтов: такой трафик неотличим от обычного TLS.
+# SNI российских сайтов из белых списков операторов: такой TLS пропускают
+# всегда. Google/YouTube в РФ замедляют, поэтому они идут вторым эшелоном.
+RU_SNI = (
+    "gosuslugi", "vk.com", "userapi", "mail.ru", "ok.ru", "sber", "ozon",
+    "wildberries", "avito", "yandex", "ya.ru", "mts.ru", "beeline", "megafon",
+    "tele2", "rt.ru", "tinkoff", "alfabank", "2gis", "kinopoisk", "dns-shop",
+)
 PREFERRED_SNI = (
     "google", "gstatic", "googleapis", "youtube",
     "microsoft", "windowsupdate", "live.com", "bing",
     "apple", "icloud", "mzstatic",
     "cloudflare", "cdn",
-    "yandex", "ya.ru", "vk.com", "userapi",
-    "mail.ru", "ok.ru", "sber", "ozon", "wildberries", "avito", "gosuslugi",
 )
 
 
@@ -192,12 +198,17 @@ def is_mobile(item: dict[str, Any]) -> bool:
 
 
 def sni_rank(item: dict[str, Any]) -> int:
-    """0 — SNI популярного сайта, 1 — любой другой, 2 — SNI нет."""
+    """0 — российский SNI из белых списков, 1 — популярный иностранный,
+    2 — любой другой, 3 — SNI нет."""
     tls = item["outbound"].get("tls") or {}
     sni = str(tls.get("server_name") or "").lower()
     if not sni:
-        return 2
-    return 0 if any(known in sni for known in PREFERRED_SNI) else 1
+        return 3
+    if any(known in sni for known in RU_SNI):
+        return 0
+    if any(known in sni for known in PREFERRED_SNI):
+        return 1
+    return 2
 
 
 def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
@@ -391,7 +402,7 @@ def main() -> int:
     parser.add_argument("--min-batch", type=int, default=60)
     # Сетевой фильтр (ступень 1): дёшево, поэтому гоняем весь список источников.
     parser.add_argument("--prefilter-concurrency", type=int, default=200)
-    parser.add_argument("--prefilter-timeout", type=float, default=1.2)
+    parser.add_argument("--prefilter-timeout", type=float, default=2.5)
     # Бюджет дорогих проверок трафиком (ступень 2).
     parser.add_argument("--max-checks-white", type=int, default=400)
     parser.add_argument("--max-checks-regular", type=int, default=120)

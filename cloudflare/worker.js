@@ -51,15 +51,20 @@ const MOBILE_PORTS = new Set([443, 80, 8443, 2053, 2083, 2087, 2096]);
 // а отдаём мобильные первыми и добиваем остальным: пустая подписка хуже,
 // чем лишний нестандартный порт.
 const MOBILE_MIN = 6;
-// SNI, которые мобильные операторы режут реже всего: для них такой трафик
-// неотличим от обычного TLS к популярному сайту. Конфиги с ними идут первыми.
+// SNI российских сайтов из белых списков операторов: TLS к ним пропускают
+// всегда, поэтому такие конфиги идут первыми. Google/YouTube в РФ замедляют,
+// так что они ниже — как и любые «иностранные» SNI.
+const RU_SNI = [
+  "gosuslugi", "vk.com", "userapi", "mail.ru", "ok.ru", "sber", "ozon",
+  "wildberries", "avito", "yandex", "ya.ru", "mts.ru", "beeline", "megafon",
+  "tele2", "rt.ru", "tinkoff", "alfabank", "2gis", "kinopoisk", "dns-shop",
+];
+// Популярные иностранные SNI: часто проходят, но в РФ их могут замедлять.
 const PREFERRED_SNI = [
   "google", "gstatic", "googleapis", "youtube",
   "microsoft", "windowsupdate", "live.com", "bing",
   "apple", "icloud", "mzstatic",
   "cloudflare", "cdn",
-  "yandex", "ya.ru", "vk.com", "userapi",
-  "mail.ru", "ok.ru", "sber", "ozon", "wildberries", "avito", "gosuslugi",
 ];
 // Внутри группы большинство ставим на 443: мобильные операторы режут его реже.
 const PORT443_SHARE = 0.75;
@@ -79,6 +84,8 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
   "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
   "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
+  // Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
+  IGARECK + "BLACK_VLESS_RUS_mobile.txt",
 ];
 
 // Обычные публичные сборники — только для группы «обычные серверы».
@@ -355,7 +362,7 @@ async function deviceLimit(env, telegramId) {
  * которую человек уже добавил в Happ, не меняется. Каждое следующее получает
  * собственный ключ, поэтому устройство можно отвязать, не трогая остальные.
  */
-async function issueForTelegram(env, account, device, label) {
+async function issueForTelegram(env, account, device, label, restore) {
   if (!env || !env.DB || !device) return { token: "", reason: "unavailable" };
   try {
     await ensureSubs(env);
@@ -381,6 +388,11 @@ async function issueForTelegram(env, account, device, label) {
           .run();
       }
       return { token: existing.token };
+    }
+    // Устройство удалили сами. Пассивная загрузка страницы не должна молча
+    // возвращать его и снова занимать слот — только явная кнопка «Подключить».
+    if (existing && Number(existing.revoked) === 1 && !restore) {
+      return { token: "", reason: "removed" };
     }
     if (used >= limit) return { token: "", reason: "limit" };
 
@@ -455,8 +467,10 @@ async function revokeDevice(env, telegramId, device) {
     const owner = await env.DB.prepare("SELECT owner FROM subs WHERE token = ?").bind(row.token).first();
     const primary = Boolean(owner && String(owner.owner) === "tg:" + telegramId);
 
-    await env.DB.prepare("DELETE FROM devices WHERE telegram_id = ? AND device = ?")
-      .bind(telegramId, device)
+    // Строку не удаляем: помечаем отвязанной, чтобы пассивный запрос страницы
+    // не создал её заново. Слот при этом свободен — считаются только revoked = 0.
+    await env.DB.prepare("UPDATE devices SET revoked = 1, last_seen = ? WHERE telegram_id = ? AND device = ?")
+      .bind(Date.now(), telegramId, device)
       .run();
 
     if (primary) {
@@ -702,7 +716,8 @@ transition:.22s ease;pointer-events:none;z-index:9}
 <section class="card login-card" id="loginCard">
 <div class="label">Вход по аккаунту</div>
 <p id="loginText">Откройте приложение через бота @noyume_vpn_bot — подписка привяжется к вашему аккаунту Telegram.</p>
-<a class="btn primary" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Открыть бота</a>
+<a class="btn primary" id="botLink" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Открыть бота</a>
+<button class="btn primary" id="restoreBtn" type="button" style="display:none;margin-top:12px">Подключить это устройство</button>
 </section>
 <section class="card" id="devicesCard" style="display:none;margin-top:14px">
 <div class="label">Аккаунт и устройства</div>
@@ -750,6 +765,8 @@ transition:.22s ease;pointer-events:none;z-index:9}
     return names[platform] || (platform ? platform.slice(0, 20) : 'Браузер');
   })();
   var data = null;
+  // Один раз после удаления текущего устройства: явный запрос на новую привязку.
+  var restoreOnce = false;
 
   function $(id) { return document.getElementById(id); }
   function toast(text) {
@@ -850,9 +867,14 @@ transition:.22s ease;pointer-events:none;z-index:9}
     $('linkCard').style.display = missing ? 'none' : 'block';
     $('loginCard').style.display = missing ? 'block' : 'none';
     if (missing) {
-      $('loginText').textContent = data.account
-        ? 'Лимит устройств исчерпан. Удалите старое устройство ниже, чтобы освободить слот, — или добавьте ещё одно за 10 ⭐.'
-        : 'Ссылка выдаётся по аккаунту Telegram. Откройте приложение через бота @noyume_vpn_bot — подписка привяжется к аккаунту.';
+      var removed = Boolean(data.removed);
+      $('loginText').textContent = removed
+        ? 'Устройство удалено, слот свободен. Ссылка этого устройства больше не работает — подключите его снова кнопкой ниже, когда понадобится.'
+        : data.account
+          ? 'Лимит устройств исчерпан. Удалите старое устройство ниже, чтобы освободить слот, — или добавьте ещё одно за 10 ⭐.'
+          : 'Ссылка выдаётся по аккаунту Telegram. Откройте приложение через бота @noyume_vpn_bot — подписка привяжется к аккаунту.';
+      $('botLink').style.display = removed ? 'none' : '';
+      $('restoreBtn').style.display = removed ? '' : 'none';
       renderDevices();
       $('statusText').textContent = data.account ? 'нужно устройство' : 'нет входа';
       $('statusDot').classList.add('bad');
@@ -907,9 +929,11 @@ transition:.22s ease;pointer-events:none;z-index:9}
   }
 
   function load() {
-    return fetch('/api/subscription', { headers: headers, cache: 'no-store' })
+    var h = headers;
+    if (restoreOnce) { h = Object.assign({}, headers); h['X-Device-Restore'] = '1'; }
+    return fetch('/api/subscription', { headers: h, cache: 'no-store' })
       .then(function (res) { if (!res.ok) throw new Error('сервис вернул ' + res.status); return res.json(); })
-      .then(function (json) { data = json; render(); })
+      .then(function (json) { restoreOnce = false; data = json; render(); })
       .catch(function (err) {
         $('statusText').textContent = 'ошибка';
         $('statusDot').classList.add('bad');
@@ -941,6 +965,14 @@ transition:.22s ease;pointer-events:none;z-index:9}
   });
 
   $('buyBtn').addEventListener('click', function () { haptic('light'); buy(); });
+  $('restoreBtn').addEventListener('click', function () {
+    var btn = $('restoreBtn');
+    btn.disabled = true;
+    restoreOnce = true;
+    haptic('light');
+    toast('Подключаем устройство…');
+    load().then(function () { btn.disabled = false; });
+  });
   $('refreshBtn').addEventListener('click', function () { haptic('light'); load(); toast('Обновлено'); });
   ['happBtn', 'incyBtn'].forEach(function (id) { $(id).addEventListener('click', function () { haptic('medium'); }); });
 
@@ -1054,11 +1086,13 @@ function isMobileServer(item) {
   return Boolean(item) && MOBILE_PORTS.has(item.port) && !UDP_SCHEMES.has(item.scheme);
 }
 
-/** 0 — SNI из популярных у операторов сайтов, 1 — любой другой, 2 — SNI нет. */
+/** 0 — российский SNI из белых списков, 1 — популярный иностранный, 2 — любой, 3 — нет. */
 function sniScore(item) {
   const sni = String(item.sni || "").toLowerCase();
-  if (!sni) return 2;
-  return PREFERRED_SNI.some((known) => sni.includes(known)) ? 0 : 1;
+  if (!sni) return 3;
+  if (RU_SNI.some((known) => sni.includes(known))) return 0;
+  if (PREFERRED_SNI.some((known) => sni.includes(known))) return 1;
+  return 2;
 }
 
 /** Идентичность сервера для дедупа: хост + SNI + публичный ключ Reality. */
@@ -1383,9 +1417,10 @@ async function payload(request, base, env) {
 
   let token = "";
   let reason = "";
+  const restore = (request.headers.get("X-Device-Restore") || "") === "1";
   if (account) {
     if (device) {
-      const issued = await issueForTelegram(env, account, device, deviceLabel(request));
+      const issued = await issueForTelegram(env, account, device, deviceLabel(request), restore);
       token = issued.token;
       reason = issued.reason || "";
     } else {
@@ -1408,6 +1443,7 @@ async function payload(request, base, env) {
     account: account ? { id: account.id, name: account.name, username: account.username } : null,
     login_required: !token && Boolean(account),
     limit_reached: reason === "limit",
+    removed: reason === "removed",
     devices,
     price: { stars: SLOT_STARS, days: SLOT_DAYS },
     happ: url ? "happ://add/" + url : "",
