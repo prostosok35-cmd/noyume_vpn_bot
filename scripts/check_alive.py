@@ -80,19 +80,70 @@ PREFERRED_SNI = (
 )
 
 
-async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
-    try:
-        async with session.get(url) as response:
-            if response.status != 200:
-                print(f"источник {url.rsplit('/', 1)[-1]}: HTTP {response.status}")
-                return []
-            text = await response.text(errors="replace")
-    except Exception as exc:  # noqa: BLE001 — источник просто пропускаем
-        print(f"источник {url.rsplit('/', 1)[-1]}: {type(exc).__name__}")
+# С мобильной сети РФ raw.githubusercontent.com закрыт целиком, поэтому те же
+# файлы пробуем взять через зеркала: jsDelivr отдаёт содержимое репозитория
+# GitHub, gh-прокси — сам raw-адрес. Один из них обычно открыт, и тогда
+# кандидаты приходят без VPN и без туннеля.
+MIRRORS = (
+    "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{path}",
+    "https://ghfast.top/https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}",
+)
+RAW_PREFIX = "https://raw.githubusercontent.com/"
+
+# 25 с на попытку: источники качаются параллельно, и один зависший адрес не
+# должен держать весь прогон (раньше было 60 с на источник без зеркал).
+SOURCE_TIMEOUT = aiohttp.ClientTimeout(total=25, connect=8, sock_read=15)
+
+
+def mirror_urls(url: str) -> list[str]:
+    """Те же файлы с других адресов: для raw-ссылки на GitHub — зеркала."""
+    if not url.startswith(RAW_PREFIX):
         return []
-    uris = iter_config_uris(text)
-    print(f"источник {url.rsplit('/', 1)[-1]}: {len(uris)} конфигов")
-    return uris
+    parts = url[len(RAW_PREFIX) :].split("/", 3)
+    if len(parts) != 4 or not all(parts):
+        return []
+    owner, repo, ref, path = parts
+    return [
+        template.format(owner=owner, repo=repo, ref=ref, path=path)
+        for template in MIRRORS
+    ]
+
+
+# Запомнили ли, что raw.githubusercontent открывается с этой сети. None — ещё
+# не знаем. Если он закрыт (обычное дело на мобильном), остальные источники
+# сразу идут через зеркала и не тратят по 25 с каждый на заведомый обрыв.
+GITHUB_DIRECT: bool | None = None
+
+
+async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
+    global GITHUB_DIRECT
+    name = url.rsplit("/", 1)[-1]
+    mirrors = mirror_urls(url)
+    attempts = list(mirrors) + [url] if GITHUB_DIRECT is False else [url, *mirrors]
+    error = "нет ответа"
+    for candidate in attempts:
+        try:
+            async with session.get(candidate, timeout=SOURCE_TIMEOUT) as response:
+                if response.status != 200:
+                    error = f"HTTP {response.status}"
+                    continue
+                text = await response.text(errors="replace")
+        except Exception as exc:  # noqa: BLE001 — источник просто пропускаем
+            error = type(exc).__name__
+            if candidate == url:
+                GITHUB_DIRECT = False
+            continue
+        uris = iter_config_uris(text)
+        if candidate == url:
+            GITHUB_DIRECT = True
+            print(f"источник {name}: {len(uris)} конфигов")
+        else:
+            mirror = urlsplit(candidate).hostname or ""
+            print(f"источник {name} через {mirror}: {len(uris)} конфигов")
+        return uris
+    print(f"источник {name}: недоступен напрямую и через зеркала ({error})")
+    return []
 
 
 async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> bool:
@@ -128,8 +179,27 @@ async def prefilter(
     results = await asyncio.gather(
         *(tcp_alive(str(item["host"]), int(item["port"]), timeout, sem) for item in items)
     )
-    alive = [item for item, ok in zip(items, results) if ok]
-    print(f"{label}: сетевой фильтр {len(alive)} из {len(items)}")
+    flags = list(results)
+    # Повтор для отсеянных: на мобильной сети SYN теряется пачками (перегрузка,
+    # CGNAT), и живой адрес регулярно вылетал на первой попытке, так и не дойдя
+    # до sing-box. Вторая попытка стоит секунды, а отсеивает в разы меньше.
+    dead = [index for index, ok in enumerate(flags) if not ok]
+    recovered = 0
+    if dead:
+        await asyncio.sleep(1.0)
+        again = await asyncio.gather(
+            *(
+                tcp_alive(str(items[index]["host"]), int(items[index]["port"]), timeout, sem)
+                for index in dead
+            )
+        )
+        for index, ok in zip(dead, again):
+            if ok:
+                flags[index] = True
+                recovered += 1
+    alive = [item for item, ok in zip(items, flags) if ok]
+    second = f" (+{recovered} со второй попытки)" if recovered else ""
+    print(f"{label}: сетевой фильтр {len(alive)} из {len(items)}{second}")
     return alive
 
 
@@ -432,7 +502,7 @@ async def open_site_tunnel(args: argparse.Namespace, url: str, token: str) -> bo
     if not items:
         print("туннель: в кеше нет кандидатов, строить не из чего")
         return False
-    reachable = await prefilter(items[: args.tunnel_pool], 50, 4.0, "туннель")
+    reachable = await prefilter(items[: args.tunnel_pool], 32, 5.0, "туннель")
     if not reachable:
         print("туннель: ни один адрес из кеша не отвечает")
         return False
@@ -1104,8 +1174,8 @@ def main() -> int:
     parser.add_argument("--check-site", action="store_true")
     # --no-tunnel: не поднимать прокси через конфиг, когда сайт режется по IP
     parser.add_argument("--no-tunnel", action="store_true")
-    parser.add_argument("--tunnel-tries", type=int, default=10)
-    parser.add_argument("--tunnel-pool", type=int, default=60)
+    parser.add_argument("--tunnel-tries", type=int, default=16)
+    parser.add_argument("--tunnel-pool", type=int, default=120)
     parser.add_argument("--dry-run", action="store_true")
     # Проверка доступности с узлов РФ (check-host.net). --no-ru-probe отключает,
     # если сервис недоступен или не нужен.
