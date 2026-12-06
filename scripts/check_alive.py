@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -29,7 +30,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
 
@@ -712,6 +713,68 @@ def select_candidates(
     return head + rest[step:] + rest[:step]
 
 
+FLAG_RE = re.compile("[\U0001F1E6-\U0001F1FF]{2}")
+
+
+def flag_emoji(code: str) -> str:
+    """"DE" → 🇩🇪."""
+    code = str(code or "").strip().upper()
+    if len(code) != 2 or not code.isalpha():
+        return ""
+    return chr(0x1F1E6 + ord(code[0]) - 65) + chr(0x1F1E6 + ord(code[1]) - 65)
+
+
+def has_flag(uri: str) -> bool:
+    label = unquote(uri.split("#", 1)[1]) if "#" in uri else ""
+    return bool(FLAG_RE.search(label))
+
+
+async def decorate_flags(items: list[dict[str, Any]], chunk: int = 100) -> None:
+    """Вписывает иконку страны в имя: без неё в Happ одни серые строки.
+
+    Cтрану знает только сервер, а бесплатные конфиги часто подписаны
+    «@best_vpn_1» без неё. Один бесплатный запрос на сотню адресов — и имя
+    становится понятным. Не ответил — ничего страшного: имена остаются как были.
+    """
+    missing = [item for item in items if not has_flag(str(item.get("uri") or ""))]
+    if not missing:
+        return
+    hosts = [str(item.get("host") or "") for item in missing]
+    found: dict[str, str] = {}
+    timeout = aiohttp.ClientTimeout(total=20, connect=8, sock_read=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, proxy=control_proxy()) as session:
+            for start in range(0, len(hosts), chunk):
+                part = [host for host in hosts[start : start + chunk] if host]
+                if not part:
+                    continue
+                async with session.post(
+                    "http://ip-api.com/batch?fields=status,query,countryCode",
+                    json=[{"query": host} for host in part],
+                ) as response:
+                    if response.status != 200:
+                        continue
+                    rows = await response.json(content_type=None)
+                for row in rows if isinstance(rows, list) else []:
+                    flag = flag_emoji(row.get("countryCode"))
+                    if row.get("status") == "success" and flag:
+                        found[str(row.get("query") or "").lower()] = flag
+    except Exception as exc:  # noqa: BLE001 — косметика, не повод падать
+        print(f"иконки стран: API недоступен ({type(exc).__name__})")
+        return
+
+    added = 0
+    for item in missing:
+        flag = found.get(str(item.get("host") or "").lower())
+        if not flag:
+            continue
+        uri = str(item["uri"])
+        label = unquote(uri.split("#", 1)[1]) if "#" in uri else f"{item['host']}:{item['port']}"
+        item["uri"] = uri.split("#", 1)[0] + "#" + quote(f"{flag} {label}")
+        added += 1
+    print(f"иконки стран: добавлены {added} из {len(missing)}")
+
+
 # Узлы check-host.net в РФ: единственный доступный из Actions способ увидеть,
 # доходит ли адрес с российской сети. Проверка из зарубежного раннера доказывает
 # только то, что сервер жив, а не то, что его пропускает мобильный оператор.
@@ -1237,6 +1300,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
         white_alive = reorder_by_ru(white_alive, reach)
         regular_alive = reorder_by_ru(regular_alive, reach)
 
+    # Иконки стран — до публикации: в Happ у каждой записи должна быть страна.
+    if not args.no_flags:
+        await decorate_flags([entry["parsed"] for entry in white_alive + regular_alive])
+
     await checker.close()
 
     payload = {
@@ -1344,6 +1411,8 @@ def main() -> int:
     parser.add_argument("--foreign-only", action="store_true")
     # --budget-minutes: потолок длительности прогона; 0 — без ограничения.
     parser.add_argument("--budget-minutes", type=float, default=0.0)
+    # --no-flags: не дописывать иконки стран (если geo-API недоступен).
+    parser.add_argument("--no-flags", action="store_true")
     # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.
     parser.add_argument("--origin", default=os.getenv("ALIVE_ORIGIN", ""))
     return asyncio.run(run(parser.parse_args()))
