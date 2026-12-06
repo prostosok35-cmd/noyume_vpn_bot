@@ -252,12 +252,6 @@ async function dispatchCheck(env, force) {
   }
 }
 
-// Пока пул обновляет телефон (Termux через мобильную сеть), прогон из Actions
-// его не перетирает: там проверка зарубежная и «живыми» оказываются адреса,
-// которые оператор не пропускает. Через 3 часа без телефона Actions снова берёт
-// обновление на себя — иначе подписка застынет на старом пуле.
-const PHONE_POOL_HOLD_MS = 3 * 3600 * 1000;
-
 /** Пул старше 50 минут — запускаем проверку в фоне, ответ не задерживаем. */
 async function refreshIfStale(env) {
   if (!env || !env.DB) return;
@@ -265,8 +259,6 @@ async function refreshIfStale(env) {
     const row = await env.DB.prepare("SELECT updated_at FROM alive WHERE id = 1").first();
     const updated = Number(row && row.updated_at) || 0;
     if (Date.now() - updated < REFRESH_EVERY_MS) return;
-    const phone = await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind("phone_pool_at").first();
-    if (phone && Date.now() - Number(phone.v) < PHONE_POOL_HOLD_MS) return;
     await dispatchCheck(env, false);
   } catch (e) {
     /* таблицы ещё нет — просто ждём первого ручного прогона */
@@ -1364,75 +1356,130 @@ async function collect() {
   return relabel(white.concat(regular));
 }
 
+/** Пул из одной таблицы: alive — проверено в Actions, alive_phone — с телефона. */
+async function readAliveTable(env, table) {
+  const row = await env.DB.prepare(
+    "SELECT data, updated_at, checked FROM " + table + " WHERE id = 1"
+  ).first();
+  if (!row || !row.data) return null;
+  if (Date.now() - Number(row.updated_at) > ALIVE_TTL_HOURS * 3600 * 1000) return null;
+  const data = JSON.parse(row.data);
+  const items = [];
+  for (const uri of data.white || []) {
+    const item = endpointOf(uri);
+    if (item) {
+      item.group = "white";
+      items.push(item);
+    }
+  }
+  for (const uri of data.regular || []) {
+    const item = endpointOf(uri);
+    if (item) {
+      item.group = "regular";
+      items.push(item);
+    }
+  }
+  if (!items.length) return null;
+  // Даже проверенный пул фильтруем под мобильный: 443/80/Cloudflare-порты и
+  // только TCP. Если подходящих совсем мало, мобильные всё равно идут первыми,
+  // а остальное добавляется запасом — лучше кривой порт, чем пусто. UDP
+  // (hysteria2/tuic) запасом не берём никогда: в старом пуле такие записи
+  // ещё могут лежать, а мобильный оператор их душит целиком.
+  const mobile = items.filter(isMobileServer);
+  const fallback = items.filter(
+    (item) => !isMobileServer(item) && !UDP_SCHEMES.has(item.scheme)
+  );
+  const chosen = mobile.length >= MOBILE_MIN ? mobile : mobile.concat(fallback);
+  return {
+    items: chosen,
+    updated_at: Number(row.updated_at),
+    checked: Number(row.checked) || 0,
+  };
+}
+
+/**
+ * Общий пул для подписки: сначала проверенные через сеть оператора (телефон),
+ * потом — проверенные в GitHub Actions. Один host:port — одна запись.
+ * Два списка не перетирают друг друга: они лежат в разных таблицах.
+ */
 async function readAlive(env) {
   if (!env || !env.DB) return null;
   try {
-    const row = await env.DB.prepare("SELECT data, updated_at, checked FROM alive WHERE id = 1").first();
-    if (!row || !row.data) return null;
-    if (Date.now() - Number(row.updated_at) > ALIVE_TTL_HOURS * 3600 * 1000) return null;
-    const data = JSON.parse(row.data);
+    const phone = await readAliveTable(env, "alive_phone");
+    const auto = await readAliveTable(env, "alive");
+    const seen = new Set();
     const items = [];
-    for (const uri of data.white || []) {
-      const item = endpointOf(uri);
-      if (item) {
-        item.group = "white";
+    if (phone) {
+      for (const item of phone.items) {
+        const key = (item.host + ":" + item.port).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        item.group = "phone";
         items.push(item);
       }
     }
-    for (const uri of data.regular || []) {
-      const item = endpointOf(uri);
-      if (item) {
-        item.group = "regular";
+    if (auto) {
+      for (const item of auto.items) {
+        const key = (item.host + ":" + item.port).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
         items.push(item);
       }
     }
     if (!items.length) return null;
-    // Даже проверенный пул фильтруем под мобильный: 443/80/Cloudflare-порты и
-    // только TCP. Если подходящих совсем мало, мобильные всё равно идут первыми,
-    // а остальное добавляется запасом — лучше кривой порт, чем пусто. UDP
-    // (hysteria2/tuic) запасом не берём никогда: в старом пуле такие записи
-    // ещё могут лежать, а мобильный оператор их душит целиком.
-    const mobile = items.filter(isMobileServer);
-    const fallback = items.filter(
-      (item) => !isMobileServer(item) && !UDP_SCHEMES.has(item.scheme)
-    );
-    const chosen = mobile.length >= MOBILE_MIN ? mobile : mobile.concat(fallback);
     return {
-      items: relabel(chosen),
-      updated_at: Number(row.updated_at),
-      checked: Number(row.checked) || 0,
+      items: relabel(items),
+      updated_at: Math.max(phone ? phone.updated_at : 0, auto ? auto.updated_at : 0),
+      checked: (phone ? phone.checked : 0) + (auto ? auto.checked : 0),
     };
   } catch (e) {
     return null;
   }
 }
 
+/** GET /alive: оба пула вместе — телефон перепроверяет и серверы из Actions. */
 async function readAlivePool(env) {
   if (!env || !env.DB) return null;
   try {
-    const row = await env.DB.prepare("SELECT data, updated_at, checked FROM alive WHERE id = 1").first();
-    if (!row || !row.data) return null;
-    const data = JSON.parse(row.data);
+    const phone = await readAliveTable(env, "alive_phone");
+    const auto = await readAliveTable(env, "alive");
+    if (!phone && !auto) return null;
+    const white = [];
+    const regular = [];
+    const seen = new Set();
+    for (const source of [phone, auto]) {
+      if (!source) continue;
+      for (const item of source.items) {
+        const key = (item.host + ":" + item.port).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        (item.group === "white" ? white : regular).push(item.uri);
+      }
+    }
     return {
       ok: true,
-      white: Array.isArray(data.white) ? data.white : [],
-      regular: Array.isArray(data.regular) ? data.regular : [],
-      checked: Number(row.checked) || 0,
-      updated_at: new Date(Number(row.updated_at)).toISOString(),
+      white: white,
+      regular: regular,
+      checked: (phone ? phone.checked : 0) + (auto ? auto.checked : 0),
+      updated_at: new Date(
+        Math.max(phone ? phone.updated_at : 0, auto ? auto.updated_at : 0)
+      ).toISOString(),
+      phone: Boolean(phone),
     };
   } catch (e) {
     return null;
   }
 }
 
-async function saveAlive(env, data, checked) {
+async function saveAlive(env, data, checked, table) {
   if (!env || !env.DB) return false;
+  const name = table === "alive_phone" ? "alive_phone" : "alive";
   try {
     await env.DB.prepare(
-      "CREATE TABLE IF NOT EXISTS alive (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0)"
+      "CREATE TABLE IF NOT EXISTS " + name + " (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0)"
     ).run();
     await env.DB.prepare(
-      "INSERT INTO alive (id, data, updated_at, checked) VALUES (1, ?, ?, ?) " +
+      "INSERT INTO " + name + " (id, data, updated_at, checked) VALUES (1, ?, ?, ?) " +
         "ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, checked = excluded.checked"
     )
       .bind(JSON.stringify(data), Date.now(), checked)
@@ -1479,6 +1526,7 @@ async function serversFromSources(base) {
 }
 
 const GROUP_TITLES = {
+  phone: "═══ ПРОВЕРЕНО ЧЕРЕЗ ВАШУ СЕТЬ ═══",
   white: "═══ МОБИЛЬНЫЕ · БЕЛЫЙ СПИСОК ═══",
   regular: "═══ ОБЫЧНЫЕ СЕРВЕРА ═══",
 };
@@ -1852,20 +1900,10 @@ export default {
       const white = sanitizeServers(data.white, 300);
       const regular = sanitizeServers(data.regular, 300);
       if (!white.length && !regular.length) return json({ error: "empty" }, 400);
-      const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0);
-      // Пул от телефона (Termux): помечаем время, чтобы Actions не перетёр его
-      // своими зарубежными проверками (см. refreshIfStale).
-      if (saved && String(data.origin || "") === "phone") {
-        try {
-          await env.DB.prepare(
-            "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
-          )
-            .bind("phone_pool_at", String(Date.now()))
-            .run();
-        } catch (e) {
-          /* метка не критична: пул уже сохранён */
-        }
-      }
+      // Пул с телефона (Termux) лежит отдельно от пула Actions: они не
+      // перетирают друг друга, а склеиваются в подписке (телефонные первыми).
+      const table = String(data.origin || "") === "phone" ? "alive_phone" : "alive";
+      const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0, table);
       return json(
         saved ? { ok: true, white: white.length, regular: regular.length } : { error: "storage unavailable" },
         saved ? 200 : 503
