@@ -31,6 +31,8 @@ const SLOT_DAYS = 30;
 // Подпись initData принимаем недельной давности: вкладка мини-приложения
 // может быть открыта долго, а старые данные всё равно не нужны.
 const INITDATA_MAX_AGE_SEC = 7 * 86400;
+// «Последний визит» обновляем не чаще раза в 6 часов — D1 считает записи.
+const LAST_SEEN_STEP_MS = 6 * 3600 * 1000;
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
 const MAX_SERVERS = 150;
@@ -64,9 +66,98 @@ const REGULAR_SOURCES = [
 
 const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
 
-const CORS = { "Access-Control-Allow-Origin": "*" };
+// Внешний CORS не нужен: страница и подписка живут на одном домене, а Happ
+// и Incy — нативные клиенты, они CORS не проверяют. Открытый `*` позволял
+// любому сайту дёргать API от имени посетителя.
+const BASE_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
 
 const SUB_TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
+
+// Защита от флуда: лимиты в памяти изолята (best-effort, на каждый контейнер).
+const RATE_PER_MIN = {
+  "/api/subscription": 60,
+  "/api/buy": 6,
+  "/api/device/revoke": 12,
+  "/api/qr": 30,
+  "/alive": 30,
+  "/tg": 60,
+};
+const rateHits = new Map();
+
+/** true — запрос пропускаем, false — пора ответить 429. */
+function allowRequest(key, limit, windowMs) {
+  const now = Date.now();
+  const hit = rateHits.get(key);
+  if (!hit || now - hit.start >= windowMs) {
+    if (rateHits.size > 20000) rateHits.clear();
+    else if (rateHits.size > 4096) {
+      for (const [k, v] of rateHits) if (now - v.start >= windowMs) rateHits.delete(k);
+    }
+    rateHits.set(key, { start: now, count: 1 });
+    return true;
+  }
+  hit.count += 1;
+  return hit.count <= limit;
+}
+
+function clientIp(request) {
+  return String(request.headers.get("CF-Connecting-IP") || "local").slice(0, 64);
+}
+
+/** Тело больше лимита не читаем: экономим CPU и память воркера. */
+function bodyTooLarge(request, limit) {
+  const length = Number(request.headers.get("Content-Length") || 0);
+  return Number.isFinite(length) && length > limit;
+}
+
+/**
+ * Читает JSON, обрывая поток, как только он больше limit. Одного заголовка
+ * Content-Length мало: запрос может прийти без него (chunked) и большим.
+ */
+async function readJsonLimited(request, limit) {
+  if (bodyTooLarge(request, limit)) return { tooLarge: true };
+  if (!request.body) return { data: null };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        try {
+          await reader.cancel();
+        } catch (e) {
+          /* поток уже закрыт */
+        }
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch (e) {
+    return { bad: true };
+  }
+  const merged = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { data: JSON.parse(new TextDecoder().decode(merged)) };
+  } catch (e) {
+    return { bad: true };
+  }
+}
+
+/** Токен служебных операций: секрет сайта важнее константы из репозитория. */
+function aliveToken(env) {
+  return (env && env.ALIVE_TOKEN) || ALIVE_TOKEN;
+}
 
 /** Случайный ключ подписки: 128 бит в hex, угадать нельзя. */
 function newToken() {
@@ -140,7 +231,8 @@ async function verifiedTelegram(request, env) {
   if (!ok) return null;
 
   const authDate = Number(params.get("auth_date") || 0);
-  if (!authDate || Date.now() / 1000 - authDate > INITDATA_MAX_AGE_SEC) return null;
+  const nowSec = Date.now() / 1000;
+  if (!authDate || nowSec - authDate > INITDATA_MAX_AGE_SEC || authDate - nowSec > 300) return null;
 
   let user;
   try {
@@ -169,7 +261,11 @@ function deviceLabel(request) {
   return /^[\w .()\-]{1,40}$/.test(raw) ? raw : "";
 }
 
+// Схему создаём один раз на изолят: DDL на каждом запросе — лишние запросы к D1.
+let schemaReady = false;
+
 async function ensureSubs(env) {
+  if (schemaReady) return;
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS subs (token TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER)"
   ).run();
@@ -182,6 +278,7 @@ async function ensureSubs(env) {
   await env.DB.prepare(
     "CREATE INDEX IF NOT EXISTS slots_tg ON slots (telegram_id, expires_at)"
   ).run();
+  schemaReady = true;
 }
 
 /** Личный ключ владельца: создаётся один раз и больше не меняется. */
@@ -241,7 +338,7 @@ async function issueForTelegram(env, account, device, label) {
     await ensureSubs(env);
     const tgId = account.id;
     const existing = await env.DB.prepare(
-      "SELECT token, revoked FROM devices WHERE telegram_id = ? AND device = ?"
+      "SELECT token, revoked, last_seen FROM devices WHERE telegram_id = ? AND device = ?"
     )
       .bind(tgId, device)
       .first();
@@ -255,9 +352,11 @@ async function issueForTelegram(env, account, device, label) {
     const limit = await deviceLimit(env, tgId);
 
     if (existing && Number(existing.revoked) === 0) {
-      await env.DB.prepare("UPDATE devices SET last_seen = ? WHERE telegram_id = ? AND device = ?")
-        .bind(Date.now(), tgId, device)
-        .run();
+      if (Date.now() - (Number(existing.last_seen) || 0) > LAST_SEEN_STEP_MS) {
+        await env.DB.prepare("UPDATE devices SET last_seen = ? WHERE telegram_id = ? AND device = ?")
+          .bind(Date.now(), tgId, device)
+          .run();
+      }
       return { token: existing.token };
     }
     if (used >= limit) return { token: "", reason: "limit" };
@@ -293,6 +392,19 @@ async function issueForTelegram(env, account, device, label) {
       )
         .bind(tgId, device, token, String(label || "").slice(0, 40), now, now)
         .run();
+    }
+
+    // Параллельные запросы могли проскочить проверку лимита — перепроверяем.
+    const after = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM devices WHERE telegram_id = ? AND revoked = 0"
+    )
+      .bind(tgId)
+      .first();
+    if (Number(after && after.n) > limit) {
+      await env.DB.prepare("UPDATE devices SET revoked = 1 WHERE telegram_id = ? AND device = ?")
+        .bind(tgId, device)
+        .run();
+      return { token: "", reason: "limit" };
     }
     return { token };
   } catch (e) {
@@ -370,9 +482,11 @@ async function subState(env, token) {
   if (!env || !env.DB || !SUB_TOKEN_RE.test(token)) return { ok: false, reason: "unknown" };
   try {
     await ensureSubs(env);
-    const row = await env.DB.prepare("SELECT owner FROM subs WHERE token = ?").bind(token).first();
+    const row = await env.DB.prepare("SELECT owner, last_seen FROM subs WHERE token = ?").bind(token).first();
     if (!row) return { ok: false, reason: "unknown" };
-    await env.DB.prepare("UPDATE subs SET last_seen = ? WHERE token = ?").bind(Date.now(), token).run();
+    if (Date.now() - (Number(row.last_seen) || 0) > LAST_SEEN_STEP_MS) {
+      await env.DB.prepare("UPDATE subs SET last_seen = ? WHERE token = ?").bind(Date.now(), token).run();
+    }
 
     const owner = String(row.owner || "");
     const match = /^tg:(\d{1,24}):([A-Za-z0-9_-]{16,64})$/.exec(owner);
@@ -396,15 +510,6 @@ async function subState(env, token) {
   } catch (e) {
     return { ok: false, reason: "unknown" };
   }
-}
-
-/** Ключ текущего открытия: аккаунт Telegram или (в браузере) это устройство. */
-async function personalToken(env, account, device, label) {
-  if (account) {
-    const issued = await issueForTelegram(env, account, device, label);
-    return issued.token;
-  }
-  return device ? tokenForOwner(env, "dev:" + device) : "";
 }
 
 /**
@@ -894,6 +999,48 @@ function parseSource(text) {
   return out;
 }
 
+/** Локальные и служебные адреса: такие конфиги не должны попадать в подписку. */
+function isPrivateHost(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".localhost")) return true;
+  if (h.includes(":")) {
+    // IPv6: петля, link-local и unique-local — служебные адреса.
+    return h === "::1" || h.startsWith("fe80:") || h.startsWith("fd") || h.startsWith("fc");
+  }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false;
+  const parts = h.split(".").map(Number);
+  if (parts.some((part) => part > 255)) return true;
+  const a = parts[0];
+  const b = parts[1];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+/** Только разбираемые конфиги поддерживаемых схем, без дублей host:port и локалки. */
+function sanitizeServers(list, limit) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (typeof raw !== "string") continue;
+    const uri = raw.trim();
+    if (uri.length < 12 || uri.length > 2048) continue;
+    const item = endpointOf(uri);
+    if (!item || isPrivateHost(item.host)) continue;
+    const key = (item.host + ":" + item.port).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(uri);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 async function fetchSource(url) {
   try {
     const res = await fetch(url, {
@@ -1139,12 +1286,18 @@ async function payload(request, base, env) {
   let token = "";
   let reason = "";
   if (account) {
-    const issued = await issueForTelegram(env, account, device, deviceLabel(request));
-    token = issued.token;
-    reason = issued.reason || "";
-  } else if (device) {
-    token = await tokenForOwner(env, "dev:" + device);
+    if (device) {
+      const issued = await issueForTelegram(env, account, device, deviceLabel(request));
+      token = issued.token;
+      reason = issued.reason || "";
+    } else {
+      // В редком браузере без localStorage устройство не назвать, но аккаунт
+      // подтверждён — отдаём основной ключ аккаунта.
+      token = await tokenForOwner(env, "tg:" + account.id);
+    }
   }
+  // Без подтверждённого аккаунта новый ключ не создаём: иначе любой анонимный
+  // запрос добавлял бы строку в базу и получал бесконечные бесплатные ссылки.
 
   const url = token ? base + "/sub/" + token : "";
   const devices = account ? await deviceSummary(env, account.id, token) : null;
@@ -1208,18 +1361,11 @@ function startText(base, token) {
   );
 }
 
-async function handleTelegram(request, env, base) {
+async function handleTelegram(request, env, base, update) {
   const secret = (env && env.TG_WEBHOOK_SECRET) || "";
   if (!secret) return new Response("webhook disabled", { status: 404 });
   if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret) {
     return new Response("forbidden", { status: 403 });
-  }
-
-  let update;
-  try {
-    update = await request.json();
-  } catch (e) {
-    return new Response("ok");
   }
 
   // Telegram запрашивает подтверждение оплаты и ждёт ответ 10 секунд.
@@ -1256,8 +1402,8 @@ async function handleTelegram(request, env, base) {
       sp.currency === "XTR" &&
       Number(sp.total_amount) === SLOT_STARS
     ) {
-      const chargeId = sp.telegram_payment_charge_id || "manual:" + tgId + ":" + Date.now();
-      const added = await addSlot(env, tgId, chargeId, SLOT_STARS);
+      const chargeId = String(sp.telegram_payment_charge_id || "").trim();
+      const added = chargeId ? await addSlot(env, tgId, chargeId, SLOT_STARS) : { ok: false };
       if (added.ok) {
         const limit = await deviceLimit(env, tgId);
         text =
@@ -1343,7 +1489,11 @@ async function handleTelegram(request, env, base) {
 function json(data, status) {
   return new Response(JSON.stringify(data), {
     status: status || 200,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...BASE_HEADERS,
+    },
   });
 }
 
@@ -1353,23 +1503,40 @@ export default {
     const path = url.pathname;
     const base = url.origin;
 
-    if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: BASE_HEADERS });
+
+    const perMinute = RATE_PER_MIN[path];
+    if (perMinute && !allowRequest(path + "|" + clientIp(request), perMinute, 60000)) {
+      return new Response(JSON.stringify({ error: "too many requests" }), {
+        status: 429,
+        headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": "60", ...BASE_HEADERS },
+      });
+    }
 
     if (path === "/" || path === "/app" || path === "/index.html") {
       return new Response(HTML, {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          // Свой и Telegram-скрипт, никаких внешних загрузок и фреймов-сюрпризов.
+          "Content-Security-Policy":
+            "default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'",
+          ...BASE_HEADERS,
+        },
       });
     }
 
     if (path === "/tg" || path === "/tg/webhook") {
       if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
-      return handleTelegram(request, env, base);
+      const parsed = await readJsonLimited(request, 200 * 1024);
+      if (parsed.tooLarge) return json({ error: "too large" }, 413);
+      return handleTelegram(request, env, base, parsed.bad ? null : parsed.data);
     }
 
     // Разовая установка webhook без токена на руках: секреты остаются в Worker.
     // GET — состояние (getWebhookInfo), POST — переустановить с оплатой звёздами.
     if (path === "/tg/setup") {
-      if (request.headers.get("x-alive-token") !== ALIVE_TOKEN) return json({ error: "forbidden" }, 403);
+      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
       if (request.method === "GET") return json((await tgApi(env, "getWebhookInfo", {})) || { ok: false });
       if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
       const secret = (env && env.TG_WEBHOOK_SECRET) || "";
@@ -1389,6 +1556,8 @@ export default {
     // Счёт на дополнительное устройство — только для подтверждённого аккаунта Telegram.
     if (path === "/api/buy") {
       if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const parsed = await readJsonLimited(request, 8 * 1024);
+      if (parsed.tooLarge) return json({ error: "too large" }, 413);
       const account = await verifiedTelegram(request, env);
       if (!account) return json({ error: "login required" }, 401);
       const link = await slotInvoiceLink(env, account.id);
@@ -1399,14 +1568,12 @@ export default {
     // Отвязка устройства: его личный ключ сразу перестаёт работать.
     if (path === "/api/device/revoke") {
       if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const parsed = await readJsonLimited(request, 8 * 1024);
+      if (parsed.tooLarge) return json({ error: "too large" }, 413);
+      if (parsed.bad) return json({ error: "bad json" }, 400);
       const account = await verifiedTelegram(request, env);
       if (!account) return json({ error: "login required" }, 401);
-      let body;
-      try {
-        body = await request.json();
-      } catch (e) {
-        return json({ error: "bad json" }, 400);
-      }
+      const body = parsed.data;
       const target = String((body && body.device) || "").trim();
       if (!SUB_TOKEN_RE.test(target)) return json({ error: "bad device" }, 400);
       const result = await revokeDevice(env, account.id, target);
@@ -1419,7 +1586,7 @@ export default {
       if (request.method === "GET") {
         // С токеном отдаём сам пул: по нему Actions перепроверяет старые серверы,
         // прежде чем добирать новые (так список не прыгает).
-        if (request.headers.get("x-alive-token") === ALIVE_TOKEN) {
+        if (request.headers.get("x-alive-token") === aliveToken(env)) {
           const pool = await readAlivePool(env);
           return json(pool || { ok: false, reason: "пул пуст" });
         }
@@ -1435,23 +1602,16 @@ export default {
             : { ok: false, reason: "нет свежего проверенного списка" }
         );
       }
-      if (request.headers.get("x-alive-token") !== ALIVE_TOKEN) return json({ error: "forbidden" }, 403);
+      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
       if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
-      let data;
-      try {
-        data = await request.json();
-      } catch (e) {
-        return json({ error: "bad json" }, 400);
-      }
-      const clean = (list) =>
-        (Array.isArray(list) ? list : [])
-          .filter(
-            (uri) =>
-              typeof uri === "string" && uri.length > 12 && uri.length < 4096 && uri.indexOf("://") > 0
-          )
-          .slice(0, 300);
-      const white = clean(data.white);
-      const regular = clean(data.regular);
+      const parsed = await readJsonLimited(request, 2 * 1024 * 1024);
+      if (parsed.tooLarge) return json({ error: "too large" }, 413);
+      if (parsed.bad) return json({ error: "bad json" }, 400);
+      const data = parsed.data || {};
+      // Принимаем только разбираемые конфиги поддерживаемых схем без локальных
+      // адресов: иначе через утёкший токен можно подсунуть пользователям чужой сервер.
+      const white = sanitizeServers(data.white, 300);
+      const regular = sanitizeServers(data.regular, 300);
       if (!white.length && !regular.length) return json({ error: "empty" }, 400);
       const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0);
       return json(
@@ -1466,7 +1626,7 @@ export default {
       if (!state.ok) return json({ error: "unknown subscription" }, 404);
       try {
         return new Response(qrSvg(base + "/sub/" + qrToken), {
-          headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+          headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store", ...BASE_HEADERS },
         });
       } catch (e) {
         return json({ error: "qr unavailable" }, 502);
@@ -1475,6 +1635,13 @@ export default {
 
     const sub = path.match(/^\/sub\/([^/]+)$/);
     if (sub) {
+      // Клиент обновляет подписку раз в полчаса; больше не нужно даже при сбоях.
+      if (!allowRequest("sub|" + sub[1].slice(0, 12) + "|" + clientIp(request), 60, 60000)) {
+        return new Response("# too many requests\n", {
+          status: 429,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "60", ...BASE_HEADERS },
+        });
+      }
       const state = await subState(env, sub[1]);
       if (!state.ok) {
         const text =
@@ -1492,13 +1659,13 @@ export default {
       if (!items.length) {
         return new Response("# серверы ещё собираются, попробуйте через пару минут\n", {
           status: 503,
-          headers: { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "120", ...CORS },
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "120", ...BASE_HEADERS },
         });
       }
       const body = buildSubscription(items);
       if (url.searchParams.get("format") === "base64") {
         return new Response(btoa(unescape(encodeURIComponent(body))), {
-          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...CORS },
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...BASE_HEADERS },
         });
       }
       return new Response(body, {
@@ -1508,11 +1675,11 @@ export default {
           "Support-Url": SUPPORT_URL,
           "Subscription-Ping-Onopen-Enabled": "1",
           "Cache-Control": "no-store",
-          ...CORS,
+          ...BASE_HEADERS,
         },
       });
     }
 
-    return new Response("not found", { status: 404, headers: { "Content-Type": "text/plain" } });
+    return new Response("not found", { status: 404, headers: { "Content-Type": "text/plain", ...BASE_HEADERS } });
   },
 };
