@@ -1168,6 +1168,11 @@ async def _run_inner(args: argparse.Namespace) -> int:
             site_up = await open_site_tunnel(args, url, token)
         if not site_up:
             print("сайт недоступен — работаю с кешем, отправка отложится")
+            print(
+                "   включите VPN-клиент и укажите его HTTP-порт: "
+                "export NOYUME_PROXY=http://127.0.0.1:10809 (Hiddify — 12334);\n"
+                "   готовый список дошлётся сам: bash scripts/termux_check.sh --publish"
+            )
         else:
             proxy = control_proxy()
             where = f"через прокси {proxy}" if proxy else "напрямую"

@@ -50,6 +50,23 @@ ALIVE_URL="${ALIVE_URL:-https://noyume-vpn-90fo5n.freebuff.site/alive}"
 REPO_DIR="${REPO_DIR:-$HOME/noyume_vpn_bot}"
 INTERVAL="${INTERVAL:-1800}"
 
+# HTTP-порт VPN-клиента (v2rayNG — 10809, Hiddify — 12334, Clash — 7890,
+# NekoBox — 2080). Нужен, чтобы сайт, кандидаты и GitHub открывались через
+# VPN, пока сам Termux выведен из VPN и проверка идёт напрямую с сети
+# оператора. Задавать руками не обязательно: если порт не задан, ищем
+# слушающий локальный порт сами. Без этого прогон на телефоне кончался
+# «туннель не поднялся» и список не отправлялся.
+if [ -z "${NOYUME_PROXY:-}" ]; then
+  for port in 10809 12334 7890 2080; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+      NOYUME_PROXY="http://127.0.0.1:$port"
+      export NOYUME_PROXY
+      echo "NOYUME_PROXY не задан — нашёл локальный прокси VPN-клиента: $NOYUME_PROXY"
+      break
+    fi
+  done
+fi
+
 # Обновление кода — отдельным режимом, а не перед каждым прогоном.
 # С мобильной сети РФ github.com не открывается: обычное `git pull` висело
 # две минуты и всё равно падало. Кандидатов и пул телефон теперь берёт с сайта,
