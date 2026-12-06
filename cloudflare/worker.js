@@ -35,6 +35,8 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/white_sni_ru.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
+  "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
+  "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
 ];
 
 // Обычные публичные сборники — только для группы «обычные серверы».

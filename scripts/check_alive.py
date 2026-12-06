@@ -45,6 +45,8 @@ WHITELIST_SOURCES = (
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/white_sni_ru.txt",
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
+    "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
+    "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
 )
 REGULAR_SOURCES = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
@@ -67,6 +69,44 @@ async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
     uris = iter_config_uris(text)
     print(f"источник {url.rsplit('/', 1)[-1]}: {len(uris)} конфигов")
     return uris
+
+
+async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> bool:
+    """Дешёвая проверка: отвечает ли host:port вообще."""
+    async with sem:
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+            _ = reader
+            return True
+        except (OSError, asyncio.TimeoutError):
+            return False
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (OSError, asyncio.TimeoutError):
+                    pass
+
+
+async def prefilter(
+    items: list[dict[str, Any]], concurrency: int, timeout: float, label: str
+) -> list[dict[str, Any]]:
+    """Ступень 1: отсеиваем заведомо мёртвые адреса до запуска sing-box.
+
+    TCP-рукопожатие в сотни раз дешевле полной проверки, поэтому через него
+    можно прогнать весь список источников и на дорогую проверку отдать лучшие.
+    """
+    if not items:
+        return []
+    sem = asyncio.Semaphore(concurrency)
+    results = await asyncio.gather(
+        *(tcp_alive(str(item["host"]), int(item["port"]), timeout, sem) for item in items)
+    )
+    alive = [item for item, ok in zip(items, results) if ok]
+    print(f"{label}: сетевой фильтр {len(alive)} из {len(items)}")
+    return alive
 
 
 async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
@@ -133,6 +173,7 @@ async def collect_new(
     skip_hosts: set[str],
     offset_hours: int = 0,
 ) -> list[dict[str, Any]]:
+    """Полный список кандидатов в нужном порядке (limit — только порядок среза)."""
     """Кандидаты из источников, которых нет в пуле (по хосту).
 
     Свежие конфиги лежат в начале каждого источника, но быстро вымирают и они же
@@ -156,14 +197,15 @@ async def collect_new(
 
     if not parsed:
         return []
-    head = parsed[: limit // 2]
-    rest = parsed[limit // 2 :]
-    tail: list[dict[str, Any]] = []
-    if rest:
-        step = offset_hours % len(rest)
-        rotated = rest[step:] + rest[:step]
-        tail = rotated[: limit - len(head)]
-    return head + tail
+    # Половина — из свежей головы, половина — ротацией по хвосту, но возвращаем
+    # весь список: сколько из него дойдёт до sing-box, решает сетевой фильтр.
+    half = max(1, len(parsed) // 2)
+    head = parsed[:half]
+    rest = parsed[half:]
+    if not rest:
+        return head
+    step = offset_hours % len(rest)
+    return head + rest[step:] + rest[:step]
 
 
 async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
@@ -209,17 +251,29 @@ async def run(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            new_white = await collect_new(
-                session,
-                WHITELIST_SOURCES,
-                min(args.max_candidates_white, max(need_white * 4, args.min_candidates)),
-                pool_hosts,
-                offset_hours,
+            candidates = await collect_new(
+                session, WHITELIST_SOURCES, 10**6, pool_hosts, offset_hours
             )
-        checked += len(new_white)
-        fresh_white = await check_items(checker, new_white, "новые · белые")
-        fresh_white.sort(key=order_key)
-        white_alive += fresh_white[:need_white]
+        print(f"белых кандидатов из источников: {len(candidates)}")
+        reachable = await prefilter(
+            candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
+        )
+
+        # Ступень 2: дорогая проверка трафиком — только по отсеянным адресам,
+        # и добираем порциями до лимита, пока не кончится бюджет проверок.
+        budget = args.max_checks_white
+        pos = 0
+        while pos < len(reachable) and budget > 0 and len(white_alive) < args.limit_white:
+            remaining = args.limit_white - len(white_alive)
+            take = min(budget, len(reachable) - pos, max(args.min_batch, remaining * 3))
+            batch = reachable[pos : pos + take]
+            pos += take
+            budget -= take
+            checked += len(batch)
+            fresh = await check_items(checker, batch, f"новые · белые (до {pos}/{len(reachable)})")
+            fresh.sort(key=order_key)
+            white_alive += fresh
+        white_alive = white_alive[: args.limit_white]
 
     # Обычные серверы — только запас: сколько их в списке, зависит от того,
     # сколько нашлось живых белых (чтобы они не занимали полсписка).
@@ -234,15 +288,15 @@ async def run(args: argparse.Namespace) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            new_regular = await collect_new(
-                session,
-                REGULAR_SOURCES,
-                min(args.max_candidates_regular, max(need_regular * 3, args.min_candidates)),
-                pool_hosts,
-                offset_hours,
+            regular_candidates = await collect_new(
+                session, REGULAR_SOURCES, 10**6, pool_hosts, offset_hours
             )
-        checked += len(new_regular)
-        fresh_regular = await check_items(checker, new_regular, "новые · обычные")
+        reachable_regular = await prefilter(
+            regular_candidates, args.prefilter_concurrency, args.prefilter_timeout, "обычные"
+        )
+        batch = reachable_regular[: args.max_checks_regular]
+        checked += len(batch)
+        fresh_regular = await check_items(checker, batch, "новые · обычные")
         fresh_regular.sort(key=order_key)
         regular_alive += fresh_regular[:need_regular]
 
@@ -282,10 +336,13 @@ def main() -> int:
     parser.add_argument("--token", default="")
     parser.add_argument("--concurrency", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=6.0)
-    parser.add_argument("--min-candidates", type=int, default=40)
-    # Белых живых мало (единицы процентов), поэтому их кандидатов берём с запасом.
-    parser.add_argument("--max-candidates-white", type=int, default=380)
-    parser.add_argument("--max-candidates-regular", type=int, default=120)
+    parser.add_argument("--min-batch", type=int, default=60)
+    # Сетевой фильтр (ступень 1): дёшево, поэтому гоняем весь список источников.
+    parser.add_argument("--prefilter-concurrency", type=int, default=200)
+    parser.add_argument("--prefilter-timeout", type=float, default=1.2)
+    # Бюджет дорогих проверок трафиком (ступень 2).
+    parser.add_argument("--max-checks-white", type=int, default=400)
+    parser.add_argument("--max-checks-regular", type=int, default=120)
     # Доля обычных серверов относительно живых белых + нижняя граница.
     parser.add_argument("--regular-share", type=float, default=0.25)
     parser.add_argument("--min-regular", type=int, default=8)
