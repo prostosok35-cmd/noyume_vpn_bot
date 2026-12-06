@@ -50,14 +50,52 @@ INTERVAL="${INTERVAL:-1800}"
 # поэтому проверка работает и без GitHub; код обновляется редко и с VPN.
 if [ "${1:-}" = "--update" ]; then
   # git умеет и socks5h://, поэтому прокси подходит любой.
+  export GIT_TERMINAL_PROMPT=0
+  # Прокси, который принял соединение и замолчал, держит git минутами;
+  # обрываем попытку сами.
+  try_pull() {
+    local label="$1"
+    shift
+    echo "Обновляю код из GitHub ($label)..."
+    timeout 90 git -C "$REPO_DIR" \
+      -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 -c http.version=HTTP/1.1 \
+      "$@" pull --ff-only
+  }
+
+  ok=0
   if [ -n "${NOYUME_PROXY:-}" ]; then
-    echo "Обновляю код из GitHub через $NOYUME_PROXY"
-    git -C "$REPO_DIR" -c "http.proxy=$NOYUME_PROXY" pull --ff-only
+    # Через прокси бывает обрыв TLS на середине рукопожатия (`unexpected eof`):
+    # узел закрыл туннель. Это часто лечится повтором — вторая попытка.
+    for attempt in 1 2; do
+      try_pull "через $NOYUME_PROXY, попытка $attempt" \
+        -c "http.proxy=$NOYUME_PROXY" && { ok=1; break; }
+      [ "$attempt" = 1 ] && sleep 3
+    done
+    # Прокси мог быть мёртвым узлом: пробуем напрямую (с раздельным
+    # туннелированием Termux иногда выпускают в интернет и без VPN).
+    if [ "$ok" = 0 ]; then
+      try_pull "напрямую" && ok=1
+    fi
   else
-    echo "Обновляю код из GitHub — без прокси нужен VPN."
-    git -C "$REPO_DIR" pull --ff-only
+    try_pull "напрямую" && ok=1
   fi
-  exit $?
+
+  if [ "$ok" = 1 ]; then
+    echo "Код обновлён."
+    exit 0
+  fi
+
+  echo
+  echo "Не удалось обновить код: GitHub не открылся ни одним способом."
+  echo "Что можно сделать:"
+  echo "  1) включить VPN и задать прокси-порт клиента (v2rayNG — 10809,"
+  echo "     Hiddify — 12334): export NOYUME_PROXY=http://127.0.0.1:10809"
+  echo "  2) выбрать в клиенте другой узел: обрыв TLS обычно значит, что"
+  echo "     этот узел не пускает GitHub;"
+  echo "  3) если NOYUME_PROXY уже задан, попробовать без него: unset NOYUME_PROXY."
+  echo
+  echo "Проверке конфигов обновление не нужно: кандидаты и пул она берёт с сайта."
+  exit 1
 fi
 
 # Токен не нужно копировать руками: он уже лежит в workflow-файле этого репозитория.
