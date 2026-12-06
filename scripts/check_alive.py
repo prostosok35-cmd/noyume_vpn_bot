@@ -131,8 +131,15 @@ async def collect_new(
     sources: tuple[str, ...],
     limit: int,
     skip_hosts: set[str],
+    offset_hours: int = 0,
 ) -> list[dict[str, Any]]:
-    """Кандидаты из источников, которых нет в пуле (по хосту)."""
+    """Кандидаты из источников, которых нет в пуле (по хосту).
+
+    Свежие конфиги лежат в начале каждого источника, но быстро вымирают и они же
+    занимали все проверки. Поэтому половина идёт из головы (там шанс выше),
+    а вторая половина — ротацией по хвосту раз в час: так за несколько прогонов
+    просматривается весь список, а не одни и те же строки.
+    """
     bodies = await asyncio.gather(*(fetch_uris(session, url) for url in sources))
     seen: set[str] = set()
     parsed: list[dict[str, Any]] = []
@@ -146,9 +153,17 @@ async def collect_new(
                 continue
             seen.add(host)
             parsed.append(item)
-            if len(parsed) >= limit:
-                return parsed
-    return parsed
+
+    if not parsed:
+        return []
+    head = parsed[: limit // 2]
+    rest = parsed[limit // 2 :]
+    tail: list[dict[str, Any]] = []
+    if rest:
+        step = offset_hours % len(rest)
+        rotated = rest[step:] + rest[:step]
+        tail = rotated[: limit - len(head)]
+    return head + tail
 
 
 async def publish(url: str, token: str, payload: dict[str, Any]) -> bool:
@@ -185,37 +200,53 @@ async def run(args: argparse.Namespace) -> int:
 
     # Шаг 2: добираем недостающее из источников.
     need_white = max(0, args.limit_white - len(white_alive))
-    need_regular = max(0, args.limit_regular - len(regular_alive))
     checked = len(white_alive) + len(regular_alive)
-    print(f"не хватает: белых {need_white}, обычных {need_regular}")
+    print(f"не хватает белых: {need_white}")
 
-    if need_white or need_regular:
-        timeout = aiohttp.ClientTimeout(total=60, sock_read=40)
+    offset_hours = int(time.time() // 3600)
+    timeout = aiohttp.ClientTimeout(total=60, sock_read=40)
+    if need_white:
         async with aiohttp.ClientSession(
             timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
         ) as session:
-            new_white = (
-                await collect_new(
-                    session, WHITELIST_SOURCES, max(need_white * 2, args.min_candidates), pool_hosts
-                )
-                if need_white
-                else []
+            new_white = await collect_new(
+                session,
+                WHITELIST_SOURCES,
+                min(args.max_candidates_white, max(need_white * 4, args.min_candidates)),
+                pool_hosts,
+                offset_hours,
             )
-            new_regular = (
-                await collect_new(
-                    session, REGULAR_SOURCES, max(need_regular * 2, args.min_candidates), pool_hosts
-                )
-                if need_regular
-                else []
-            )
-
-        checked += len(new_white) + len(new_regular)
+        checked += len(new_white)
         fresh_white = await check_items(checker, new_white, "новые · белые")
-        fresh_regular = await check_items(checker, new_regular, "новые · обычные")
         fresh_white.sort(key=order_key)
-        fresh_regular.sort(key=order_key)
         white_alive += fresh_white[:need_white]
+
+    # Обычные серверы — только запас: сколько их в списке, зависит от того,
+    # сколько нашлось живых белых (чтобы они не занимали полсписка).
+    white_target = min(len(white_alive), args.limit_white)
+    regular_cap = max(
+        args.min_regular, min(args.limit_regular, round(white_target * args.regular_share))
+    )
+    need_regular = max(0, regular_cap - len(regular_alive))
+    print(f"обычные: цель {regular_cap}, не хватает {need_regular}")
+
+    if need_regular:
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
+        ) as session:
+            new_regular = await collect_new(
+                session,
+                REGULAR_SOURCES,
+                min(args.max_candidates_regular, max(need_regular * 3, args.min_candidates)),
+                pool_hosts,
+                offset_hours,
+            )
+        checked += len(new_regular)
+        fresh_regular = await check_items(checker, new_regular, "новые · обычные")
+        fresh_regular.sort(key=order_key)
         regular_alive += fresh_regular[:need_regular]
+
+    regular_alive = regular_alive[:regular_cap]
 
     await checker.close()
 
@@ -252,6 +283,12 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=6.0)
     parser.add_argument("--min-candidates", type=int, default=40)
+    # Белых живых мало (единицы процентов), поэтому их кандидатов берём с запасом.
+    parser.add_argument("--max-candidates-white", type=int, default=380)
+    parser.add_argument("--max-candidates-regular", type=int, default=120)
+    # Доля обычных серверов относительно живых белых + нижняя граница.
+    parser.add_argument("--regular-share", type=float, default=0.25)
+    parser.add_argument("--min-regular", type=int, default=8)
     parser.add_argument("--limit-white", type=int, default=120)
     parser.add_argument("--limit-regular", type=int, default=30)
     # --fresh: не брать пул, собрать всё заново (пригодится, если пул испорчен)
