@@ -464,6 +464,8 @@ def control_proxy() -> str | None:
     """Через что ходить на сайт: свой туннель важнее внешнего прокси."""
     return SITE_PROXY or CONTROL_PROXY
 _TUNNEL: tuple[asyncio.subprocess.Process, str] | None = None
+# Текущий Checker: нужен, чтобы закрыть его HTTP-сессию при Ctrl+C.
+_CHECKER: Any = None
 
 
 def _free_port() -> int:
@@ -534,12 +536,12 @@ async def close_tunnel() -> None:
         await _stop_singbox(proc, tmpdir)
 
 
-async def site_reachable(url: str, token: str) -> bool:
+async def site_reachable(url: str, token: str, total: float = 25) -> bool:
     """Доходит ли до /alive. Через прокси, если он уже поднят."""
     if not url or not token:
         return False
     try:
-        timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=15)
+        timeout = aiohttp.ClientTimeout(total=total, connect=10, sock_read=15)
         async with aiohttp.ClientSession(
             timeout=timeout, connector=site_connector(), proxy=control_proxy()
         ) as session:
@@ -580,19 +582,28 @@ async def open_site_tunnel(args: argparse.Namespace, url: str, token: str) -> bo
     if not reachable:
         print("туннель: ни один адрес из кеша не отвечает")
         return False
+    # Каждая попытка — до 12 с вместо 25: кандидатов немного, и по логу должно
+    # быть видно, какие из них пробовали. Туннель нужен только для публикации,
+    # а проверка конфигов всё равно идёт напрямую.
+    tried = 0
     for item in reachable[: args.tunnel_tries]:
+        tried += 1
         started = await _start_singbox(binary, item["outbound"])
         if not started:
+            print(f"туннель: {item['host']}:{item['port']} — sing-box не запустился")
             continue
         proc, port, tmpdir = started
         SITE_PROXY = f"http://127.0.0.1:{port}"
-        if await site_reachable(url, token):
+        if await site_reachable(url, token, total=12):
             _TUNNEL = (proc, tmpdir)
             print(f"туннель через {item['host']}:{item['port']} — сайт снова доступен")
             return True
         SITE_PROXY = None
         await _stop_singbox(proc, tmpdir)
-    print("туннель не поднялся ни на одном конфиге")
+        print(f"туннель: {item['host']}:{item['port']} — не пустил")
+    print(
+        f"туннель не поднялся ни на одном конфиге (пробовал {tried} из {len(reachable)})"
+    )
     return False
 
 
@@ -1032,10 +1043,13 @@ async def diag_site(url: str, token: str) -> int:
         print("ALIVE_TOKEN не задан — /alive не проверяю")
         return 0
     status = 0
+    proxy = control_proxy()
+    if proxy:
+        print(f"сайт проверяю через прокси {proxy}")
     try:
         timeout = aiohttp.ClientTimeout(total=25, connect=12, sock_read=12)
         async with aiohttp.ClientSession(
-            timeout=timeout, connector=site_connector(), proxy=control_proxy()
+            timeout=timeout, connector=site_connector(), proxy=proxy
         ) as session:
             async with session.get(url, headers={"x-alive-token": token}) as response:
                 status = response.status
@@ -1049,14 +1063,23 @@ async def diag_site(url: str, token: str) -> int:
 
 async def run(args: argparse.Namespace) -> int:
     """Обёртка: туннель до сайта (если он поднялся) гасится при любом выходе."""
+    global _CHECKER
     try:
         return await _run_inner(args)
     finally:
+        # Ctrl+C посреди проверки: без этого в лог летел трейсбек
+        # с «Unclosed client session», хотя всё уже остановлено.
+        if _CHECKER is not None:
+            checker, _CHECKER = _CHECKER, None
+            try:
+                await checker.close()
+            except Exception:  # noqa: BLE001 — выходу это не мешает
+                pass
         await close_tunnel()
 
 
 async def _run_inner(args: argparse.Namespace) -> int:
-    global CONTROL_PROXY
+    global CONTROL_PROXY, _CHECKER
     url = args.url or os.getenv("ALIVE_URL", "")
     token = args.token or os.getenv("ALIVE_TOKEN", "")
 
@@ -1139,7 +1162,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
     if url and token:
         site_up = await site_reachable(url, token)
         if not site_up and not args.no_tunnel:
-            print("сайт напрямую не открывается — пробую через проверенный конфиг")
+            proxy = control_proxy()
+            via = f"даже через прокси {proxy}" if proxy else "напрямую"
+            print(f"сайт не открывается {via} — пробую через проверенный конфиг")
             site_up = await open_site_tunnel(args, url, token)
         if not site_up:
             print("сайт недоступен — работаю с кешем, отправка отложится")
@@ -1153,6 +1178,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
         await flush_pending(url, token)
 
     checker = Checker(args.singbox, concurrency=args.concurrency, timeout=args.timeout)
+    _CHECKER = checker
     if not checker.available:
         print(f"sing-box не найден: {args.singbox}")
         return 2
@@ -1350,6 +1376,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
 
     if not site_up:
         print("сайт недоступен — отправлять некуда, сохраняю список")
+        print(
+            "публикация проверок не делает: можно включить VPN для Termux "
+            "(или задать NOYUME_PROXY) и дослать список — bash scripts/termux_check.sh --publish"
+        )
         save_pending(payload)
         return 1
 
@@ -1415,7 +1445,11 @@ def main() -> int:
     parser.add_argument("--no-flags", action="store_true")
     # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.
     parser.add_argument("--origin", default=os.getenv("ALIVE_ORIGIN", ""))
-    return asyncio.run(run(parser.parse_args()))
+    try:
+        return asyncio.run(run(parser.parse_args()))
+    except KeyboardInterrupt:
+        print("\nостановлено с клавиатуры: пул в подписке не тронут")
+        return 130
 
 
 if __name__ == "__main__":
