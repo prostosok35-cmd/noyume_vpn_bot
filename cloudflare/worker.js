@@ -11,7 +11,7 @@ const SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
 const PROFILE_TITLE = "Noyume VPN";
 const UPDATE_INTERVAL_MIN = 30;
 const CACHE_TTL_SEC = 900;
-const MAX_SERVERS = 60;
+const MAX_SERVERS = 150;
 // 80% — белые списки, 20% — обычные публичные серверы (как запас, они чаще блокируются).
 const WHITE_SHARE = 0.8;
 // Внутри группы большинство ставим на 443: мобильные операторы режут его реже.
@@ -27,6 +27,9 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
   IGARECK + "WHITE-CIDR-RU-all.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
+  "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/white_sni_ru.txt",
+  "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
+  "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
 ];
 
 // Обычные публичные сборники — только для группы «обычные серверы».
@@ -408,7 +411,8 @@ async function collectGroup(sources, seen) {
     for (const uri of list) {
       const item = endpointOf(uri);
       if (!item) continue;
-      const key = item.host.toLowerCase() + ":" + item.port;
+      // Один хост — одна запись: иначе мёртвый IP с пятью портами съедает пять мест.
+      const key = item.host.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
       items.push(item);
@@ -443,7 +447,7 @@ async function collect() {
 
 async function servers(base) {
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  const key = new Request(base + "/__cache/servers-whitelist-v5");
+  const key = new Request(base + "/__cache/servers-whitelist-v6");
   if (cache) {
     try {
       const hit = await cache.match(key);
