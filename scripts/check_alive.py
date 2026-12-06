@@ -143,6 +143,15 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str]]:
     except Exception as exc:  # noqa: BLE001
         print(f"пул недоступен ({type(exc).__name__}), собираем с нуля")
         return [], []
+    # Без верного токена воркер отвечает 200 и сводкой {"servers": N} — без
+    # списков. Раньше это выглядело как «пул пуст», и прогон зря собирал всё
+    # с нуля, не перепроверив текущую подписку.
+    if "white" not in data and "regular" not in data:
+        print(
+            "пул: воркер не принял токен (в ответе нет списков) — "
+            "ALIVE_TOKEN должен совпадать с Sites → Secrets → ALIVE_TOKEN"
+        )
+        return [], []
     white = [uri for uri in data.get("white", []) if isinstance(uri, str)]
     regular = [uri for uri in data.get("regular", []) if isinstance(uri, str)]
     print(f"пул с воркера: белых {len(white)}, обычных {len(regular)}")
