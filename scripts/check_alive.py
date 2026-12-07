@@ -174,9 +174,18 @@ async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore
                     pass
 
 
-# Узлы, которые с мобильной сети РФ закрыты целиком. Если Termux до них
-# дотянулся, его трафик уходит не через оператора, а через VPN-туннель.
-EGRESS_PROBES = (("raw.githubusercontent.com", 443), ("github.com", 443))
+# Адреса, которые с мобильной сети РФ не открываются по-настоящему: DPI
+# обрывает TLS после ClientHello. Проверяем именно HTTPS-запрос, а не одно
+# TCP-рукопожатие: SYN до 443 проходит и при блокировке по SNI, поэтому
+# прежняя TCP-проверка врала «Termux через VPN» на честной мобильной сети
+# (именно так и случилось, когда Termux был в исключениях VPN-клиента).
+EGRESS_PROBES = (
+    (
+        "raw.githubusercontent.com",
+        "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/README.md",
+    ),
+    ("github.com", "https://github.com/robots.txt"),
+)
 
 
 async def egress_via_vpn() -> str:
@@ -185,16 +194,52 @@ async def egress_via_vpn() -> str:
     Смотреть на наличие `tun*` в /sys/class/net нельзя: при раздельном
     туннелировании (Termux исключён из VPN-клиента) интерфейс на телефоне есть,
     а трафик Termux всё равно выходит через вышку оператора. Поэтому проверяем
-    сам факт: эти адреса с мобильной сети закрыты, значит ответ на них означает,
-    что запросы завернулись в туннель.
+    сам факт: если запрос до закрытого адреса реально дошёл (любой HTTP-ответ,
+    даже 404), значит трафик завернулся в туннель.
     """
-    sem = asyncio.Semaphore(2)
-    results = await asyncio.gather(
-        *(tcp_alive(host, port, 6.0, sem) for host, port in EGRESS_PROBES)
-    )
-    for (host, _port), ok in zip(EGRESS_PROBES, results):
-        if ok:
-            return host
+    timeout = aiohttp.ClientTimeout(total=8, connect=5, sock_read=6)
+    # trust_env=False: http_proxy из окружения (--site-proxy, NOYUME_PROXY) не
+    # должен выдавать себя за прямой выход в сеть.
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+        for host, url in EGRESS_PROBES:
+            try:
+                async with session.get(url) as response:
+                    await response.read()
+                    status = response.status
+            except Exception:  # noqa: BLE001 — это проверка, а не работа
+                continue
+            if 200 <= status < 500:
+                return host
+    return ""
+
+
+def default_iface() -> str:
+    """Интерфейс маршрута по умолчанию (на Android — /proc/net/route).
+
+    Наличие tun-интерфейса при раздельном туннелировании ничего не значит, но
+    имя маршрута по умолчанию подсказывает, что Termux вообще не в мобильной
+    сети: например, телефон подключён к Wi-Fi.
+    """
+    try:
+        lines = Path("/proc/net/route").read_text(errors="replace").splitlines()[1:]
+    except OSError:
+        return ""
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 1 and fields[1] == "00000000":
+            return fields[0]
+    return ""
+
+
+def iface_kind(iface: str) -> str:
+    """Человеческая подпись к имени интерфейса; пусто, если непонятно."""
+    name = iface.lower()
+    if name.startswith(("wlan", "swlan", "ap")):
+        return "это Wi-Fi, а не мобильная сеть оператора"
+    if name.startswith(("rmnet", "ccmni", "pdp", "v4-", "clat")):
+        return "мобильная сеть оператора"
+    if name.startswith(("tun", "utun", "ppp", "wg")):
+        return "туннель VPN"
     return ""
 
 
@@ -1161,22 +1206,37 @@ async def _run_inner(args: argparse.Namespace) -> int:
         or in_actions
     ):
         via = await egress_via_vpn()
+        iface = default_iface()
+        kind = iface_kind(iface)
+        where = f"   сеть: маршрут по умолчанию {iface}"
+        if kind:
+            where += f" — {kind}"
         if via:
             print(
-                f"!! Termux вышел в сеть через VPN (открылся {via}, а с мобильной "
-                "сети он закрыт).\n"
-                "   Такая проверка говорит про VPN, а не про вашего оператора.\n"
-                "   Как проверять честно, не выключая VPN: в настройках клиента "
-                "(Happ / Hiddify / v2rayNG / Clash) включите раздельное "
-                "туннелирование и исключите Termux — остальной телефон останется "
-                "под VPN, а Termux пойдёт напрямую. Для сайта и обновлений "
-                "передайте HTTP-порт клиента: --site-proxy http://127.0.0.1:10809.\n"
-                "   Проверить через VPN намеренно: --allow-vpn"
+                f"!! Termux дошёл до {via} (с мобильной сети РФ это не проходит).\n"
+                "   Значит, его трафик уходит не через вашего оператора: либо VPN,\n"
+                "   либо другое подключение (Wi-Fi). Такая проверка говорит не о сети SIM.\n"
+                + (where + "\n" if iface else "")
+                + "   Что проверить:\n"
+                "   1) Termux в исключениях клиента (Happ / Hiddify / v2rayNG / Clash)"
+                " — раздельное туннелирование по приложениям;\n"
+                "   2) телефон на мобильных данных, а не на Wi-Fi;\n"
+                "   3) после включения исключения Termux перезапустите: Android"
+                " применяет правила при новом соединении, старую сессию с VPN"
+                " может оставить как есть. Закройте Termux полностью (свайп из"
+                " списка задач) и откройте заново.\n"
+                "   Для сайта и обновлений при этом передайте HTTP-порт клиента:"
+                " NOYUME_PROXY=http://127.0.0.1:10809.\n"
+                "   Если уверены, что Termux идёт через оператора (у некоторых"
+                " операторов GitHub не режется): ALLOW_VPN=1 bash"
+                " scripts/termux_check.sh пропустит эту страховку."
             )
             return 3
         # Обратный случай тоже проговариваем: по логу должно быть видно, что
         # проверка шла с сети оператора, а не «наверное, напрямую».
-        print("сеть: Termux идёт напрямую (GitHub с мобильной сети закрыт) — проверка с сети оператора")
+        print("сеть: Termux идёт напрямую (GitHub с мобильной сети не открывается) — проверка с сети оператора")
+        if iface:
+            print(where)
     elif args.foreign_only:
         print("сеть: зарубежный раннер GitHub Actions — собираю только иностранные серверы")
     elif in_actions:
