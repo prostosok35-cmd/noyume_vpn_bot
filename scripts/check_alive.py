@@ -1401,14 +1401,21 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
             "      и повторите --why."
         )
         return 1
-    white, _regular, _pool_ok = await fetch_pool(url, token)
-    if not white:
-        white = read_pool_cache()
-        if white:
-            print(f"пул с сайта недоступен — беру кеш прошлого прогона: {len(white)}")
-    if not white:
-        print("в пуле нет белых конфигов — разбирать нечего")
-        return 1
+    single = str(getattr(args, "why_uri", "") or "").strip()
+    picks: list[str] = []
+    white: list[str] = []
+    if single:
+        picks = [single]
+        print("разбираю указанный конфиг")
+    else:
+        white, _regular, _pool_ok = await fetch_pool(url, token)
+        if not white:
+            white = read_pool_cache()
+            if white:
+                print(f"пул с сайта недоступен — беру кеш прошлого прогона: {len(white)}")
+        if not white:
+            print("в пуле нет белых конфигов — разбирать нечего")
+            return 1
     binary = shutil.which(args.singbox) or ""
     if not binary:
         print(f"sing-box не найден: {args.singbox}")
@@ -1427,10 +1434,13 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
         version = ""
     if version:
         print(version)
-    count = max(1, min(args.why, len(white)))
-    step = max(1, len(white) // count)
-    picks = [white[index * step] for index in range(count) if index * step < len(white)]
-    print(f"разбираю {len(picks)} белых из пула ({len(white)})")
+    if not single:
+        count = max(1, min(args.why, len(white)))
+        step = max(1, len(white) // count)
+        picks = [
+            white[index * step] for index in range(count) if index * step < len(white)
+        ]
+        print(f"разбираю {len(picks)} белых из пула ({len(white)})")
     sem = asyncio.Semaphore(1)
     tcp_ok_n = tls_ok_n = tls_n = alive_n = checked = 0
     for index, uri in enumerate(picks, 1):
@@ -1460,8 +1470,9 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     print()
     if alive_n:
         print(f"итог: {alive_n} из {checked} работают — сеть их пропускает.")
-        print("      Остальные отсеялись по причине из строк sing-box — так у мёртвых")
-        print("      конфигов и бывает; сеть тут ни при чём.")
+        if alive_n < checked:
+            print("      Остальные отсеялись по причине из строк sing-box — так у мёртвых")
+            print("      конфигов и бывает; сеть тут ни при чём.")
     elif tcp_ok_n == 0:
         print("итог: TCP не открывается — оператор блокирует сами адреса.")
         print("      Нужны конфиги на разрешённых (российских) адресах: другой код")
@@ -1557,7 +1568,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
         return await diag_site(url, token)
 
     # Разбор белых конфигов: на каком шаге их режет сеть оператора.
-    if args.why:
+    if args.why or args.why_uri:
         return await diag_why(url, token, args)
 
 
@@ -1975,6 +1986,8 @@ def main() -> int:
     parser.add_argument("--check-site", action="store_true")
     # --why [N]: разобрать N белых конфигов из пула — TCP, TLS по SNI и лог sing-box
     parser.add_argument("--why", nargs="?", type=int, const=5, default=0)
+    # --why-uri: то же для одного конкретного конфига (например, узла из Happ)
+    parser.add_argument("--why-uri", default="")
     # --no-tunnel: не поднимать прокси через конфиг, когда сайт режется по IP
     parser.add_argument("--no-tunnel", action="store_true")
     # --site-proxy: HTTP-порт VPN-клиента для сайта и источников (не для проверки!)

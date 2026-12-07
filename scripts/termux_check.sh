@@ -29,6 +29,7 @@
 #   bash scripts/termux_check.sh --publish # дослать отложенный список (сеть пропадала)
 #   bash scripts/termux_check.sh --check   # 20 секунд: сайт, токен и кандидаты
 #   bash scripts/termux_check.sh --why     # почему белые не проходят: TCP, TLS по SNI
+#   bash scripts/termux_check.sh --why-uri 'vless://…'  # то же для одного конфига
 #   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN или NOYUME_PROXY)
 #
 # VPN на телефоне можно не выключать. Включите в VPN-клиенте раздельное
@@ -206,6 +207,18 @@ if [ "${1:-}" = "--why" ]; then
     --origin phone \
     --singbox "$(command -v sing-box || echo sing-box)" \
     --why "${2:-5}"
+  exit $?
+fi
+
+# То же для одного конфига: ссылку можно взять в клиенте (Happ → поделиться
+# профилем). Скрипт печатает только тип, адрес, порт и SNI — ключи не выводит.
+if [ "${1:-}" = "--why-uri" ]; then
+  python "$REPO_DIR/scripts/check_alive.py" \
+    --url "$ALIVE_URL" \
+    --token "$ALIVE_TOKEN" \
+    --origin phone \
+    --singbox "$(command -v sing-box || echo sing-box)" \
+    --why-uri "${2:-}"
   exit $?
 fi
 
