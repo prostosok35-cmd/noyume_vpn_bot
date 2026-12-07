@@ -31,6 +31,7 @@
 #   bash scripts/termux_check.sh --why     # почему белые не проходят: TCP, TLS по SNI
 #   bash scripts/termux_check.sh --why-uri 'vless://…'  # то же для одного конфига
 #   bash scripts/termux_check.sh --why-uri 'https://…'  # или для подписки (до 5)
+#   bash scripts/termux_check.sh --why-host host:port [sni]  # один адрес без конфига
 #   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN или NOYUME_PROXY)
 #
 # VPN на телефоне можно не выключать. Включите в VPN-клиенте раздельное
@@ -220,6 +221,20 @@ if [ "${1:-}" = "--why-uri" ]; then
     --origin phone \
     --singbox "$(command -v sing-box || echo sing-box)" \
     --why-uri "${2:-}"
+  exit $?
+fi
+
+# Когда узел нельзя выгрузить ссылкой (подписка в Happ не даёт экспорта):
+# проверяем только адрес и SNI из профиля — этого хватает, чтобы понять,
+# пропускает ли его оператор.
+if [ "${1:-}" = "--why-host" ]; then
+  python "$REPO_DIR/scripts/check_alive.py" \
+    --url "$ALIVE_URL" \
+    --token "$ALIVE_TOKEN" \
+    --origin phone \
+    --singbox "$(command -v sing-box || echo sing-box)" \
+    --why-host "${2:-}" \
+    --why-sni "${3:-}"
   exit $?
 fi
 

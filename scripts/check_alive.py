@@ -1609,6 +1609,59 @@ async def run(args: argparse.Namespace) -> int:
         await close_tunnel()
 
 
+async def diag_host(spec: str, sni: str) -> int:
+    """Один адрес без конфига: режет ли сеть TCP или TLS по SNI.
+
+    Нужно, когда узел нельзя выгрузить ссылкой (например, подписка в Happ не
+    даёт экспорта): из профиля видно адрес, порт и SNI — этого хватает, чтобы
+    понять, пропускает ли оператор этот узел.
+    """
+    host, _, port_text = spec.strip().partition(":")
+    host = host.strip()
+    if not host:
+        print("нужен адрес: --why-host host:port [sni]")
+        return 1
+    port = int(port_text) if port_text.isdigit() else 443
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, port, family=socket.AF_INET
+        )
+        resolved = infos[0][4][0]
+    except OSError:
+        print(f"{host}:{port}: имя не резолвится (DNS через VPN-клиент?)")
+        return 1
+    print(f"адрес {host}:{port} → {resolved}")
+    sem = asyncio.Semaphore(1)
+    tcp_ok = await tcp_alive(host, port, 8.0, sem)
+    print(f"   TCP: {'открыт' if tcp_ok else 'НЕ открывается'}")
+    if not tcp_ok:
+        print(
+            "итог: этот адрес не открывается — либо сеть его режет, либо на нём\n"
+            "      никто не слушает. Если адрес взят из профиля, который сейчас\n"
+            "      работает, — клиент ходит не на него: где-то промежуточный сервер\n"
+            "      или другой транспорт."
+        )
+        return 0
+    name = sni.strip() or ("" if resolved == host else host)
+    if not name:
+        print("итог: TCP проходит; если сервер с TLS — укажите его имя: --why-host host:port sni")
+        return 0
+    tls_ok, text = await _tls_probe(host, port, name, 10.0)
+    print(f"   TLS по SNI {name}: {text}")
+    if tls_ok:
+        print(
+            "итог: адрес и SNI проходят — такой узел на этой SIM работать может.\n"
+            "      Адреса пула не проходят, значит оператор пускает не всё:\n"
+            "      ищите конфиги на таких же адресах, а не перебором."
+        )
+    else:
+        print(
+            "итог: TCP открыт, а TLS обрывается — сеть режет по SNI.\n"
+            "      Нужен SNI из белого списка оператора; адрес тут ни при чём."
+        )
+    return 0
+
+
 async def _run_inner(args: argparse.Namespace) -> int:
     global CONTROL_PROXY, _CHECKER
     url = args.url or os.getenv("ALIVE_URL", "")
@@ -1628,6 +1681,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Быстрая диагностика сети: доходит ли телефон до самого сайта.
     if args.check_site:
         return await diag_site(url, token)
+
+    # Один адрес без конфига: когда узел нельзя выгрузить ссылкой.
+    if args.why_host:
+        return await diag_host(args.why_host, args.why_sni)
 
     # Разбор белых конфигов: на каком шаге их режет сеть оператора.
     if args.why or args.why_uri:
@@ -2050,6 +2107,9 @@ def main() -> int:
     parser.add_argument("--why", nargs="?", type=int, const=5, default=0)
     # --why-uri: то же для одного конкретного конфига (например, узла из Happ)
     parser.add_argument("--why-uri", default="")
+    # --why-host host:port [--why-sni sni]: то же без конфига, по адресу
+    parser.add_argument("--why-host", default="")
+    parser.add_argument("--why-sni", default="")
     # --no-tunnel: не поднимать прокси через конфиг, когда сайт режется по IP
     parser.add_argument("--no-tunnel", action="store_true")
     # --site-proxy: HTTP-порт VPN-клиента для сайта и источников (не для проверки!)
