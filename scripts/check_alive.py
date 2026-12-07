@@ -243,6 +243,71 @@ def iface_kind(iface: str) -> str:
     return ""
 
 
+# Сервис, который отвечает, каким адресом запрос виден в интернете. Хватает
+# обычного HTTP без TLS: с мобильной сети РФ такой запрос не режется по SNI, а
+# ответ совсем короткий. По стране внешнего IP видно главное — трафик Termux
+# выходит через оператора (страна RU) или уже за границей (значит, туннель).
+EGRESS_IP_URL = "http://ip-api.com/json/?fields=query,countryCode,isp"
+
+
+async def egress_country(proxy: str | None = None) -> tuple[str, str]:
+    """(страна, IP) этого запроса; ("", ""), если сервис не ответил."""
+    timeout = aiohttp.ClientTimeout(total=8, connect=5, sock_read=6)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            async with session.get(EGRESS_IP_URL, proxy=proxy) as response:
+                if response.status != 200:
+                    return "", ""
+                data = await response.json(content_type=None)
+    except Exception:  # noqa: BLE001 — это проверка, а не работа
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    return str(data.get("countryCode") or ""), str(data.get("query") or "")
+
+
+async def vpn_egress() -> tuple[bool, str]:
+    """(трафик Termux уходит в туннель, чем именно это видно).
+
+    Признаки по надёжности:
+    1) внешний IP не российский — трафик уже вышел за границу, то есть идёт
+       через VPN-клиент, а не через вышку оператора;
+    2) маршрут по умолчанию tun/wg/ppp — то же самое, но прямо по таблице
+       маршрутов;
+    3) маршрут по умолчанию wlan — это Wi-Fi, а не мобильная сеть.
+
+    Открытый GitHub сам по себе признаком больше не считается: у части
+    операторов raw.githubusercontent.com открыт, и прежняя страховка
+    останавливала честные прогоны на ровном месте.
+    """
+    iface = default_iface()
+    kind = iface_kind(iface)
+    where = f"   сеть: маршрут по умолчанию {iface}" + (f" — {kind}" if kind else "")
+    if kind.startswith("туннель"):
+        return True, where.strip()
+    if kind.startswith("это Wi-Fi"):
+        return True, where.strip()
+    country, ip = await egress_country()
+    if country:
+        where_ip = f"внешний IP {ip} — {country}" if ip else f"страна выхода — {country}"
+        where_ip += f" ({kind})" if kind else ""
+        if country.upper() == "RU":
+            return False, f"{where_ip}, это адрес оператора"
+        return True, (
+            f"{where_ip}: трафик Termux выходит за границу, значит он внутри туннеля"
+        )
+    # Внешний IP не определить: сервис закрыт оператором или ответ не дошёл.
+    # Остаётся GitHub — но его ответ только для информации, прогон не блокирует.
+    via = await egress_via_vpn()
+    tail = f" ({kind})" if kind else ""
+    if via:
+        return False, (
+            f"{via} открывается напрямую{tail} — у части операторов это нормально, "
+            "признаком VPN не считаю"
+        )
+    return False, f"внешний IP и GitHub не ответили{tail} — иду как напрямую"
+
+
 async def prefilter(
     items: list[dict[str, Any]], concurrency: int, timeout: float, label: str
 ) -> list[dict[str, Any]]:
@@ -1213,19 +1278,13 @@ async def _run_inner(args: argparse.Namespace) -> int:
         or args.allow_vpn
         or in_actions
     ):
-        via = await egress_via_vpn()
-        iface = default_iface()
-        kind = iface_kind(iface)
-        where = f"   сеть: маршрут по умолчанию {iface}"
-        if kind:
-            where += f" — {kind}"
-        if via:
+        tunnel, reason = await vpn_egress()
+        if tunnel:
             print(
-                f"!! Termux дошёл до {via} (с мобильной сети РФ это не проходит).\n"
-                "   Значит, его трафик уходит не через вашего оператора: либо VPN,\n"
-                "   либо другое подключение (Wi-Fi). Такая проверка говорит не о сети SIM.\n"
-                + (where + "\n" if iface else "")
-                + "   Что проверить:\n"
+                f"!! Termux идёт не через оператора: {reason}.\n"
+                "   Значит, его трафик уходит через VPN или Wi-Fi, и проверка\n"
+                "   скажет не о вашей сети SIM.\n"
+                "   Что проверить:\n"
                 "   1) Termux в исключениях клиента (Happ / Hiddify / v2rayNG / Clash)"
                 " — раздельное туннелирование по приложениям;\n"
                 "   2) телефон на мобильных данных, а не на Wi-Fi;\n"
@@ -1235,16 +1294,13 @@ async def _run_inner(args: argparse.Namespace) -> int:
                 " списка задач) и откройте заново.\n"
                 "   Для сайта и обновлений при этом передайте HTTP-порт клиента:"
                 " NOYUME_PROXY=http://127.0.0.1:10809.\n"
-                "   Если уверены, что Termux идёт через оператора (у некоторых"
-                " операторов GitHub не режется): ALLOW_VPN=1 bash"
+                "   Если уверены, что Termux идёт через оператора: ALLOW_VPN=1 bash"
                 " scripts/termux_check.sh пропустит эту страховку."
             )
             return 3
-        # Обратный случай тоже проговариваем: по логу должно быть видно, что
-        # проверка шла с сети оператора, а не «наверное, напрямую».
-        print("сеть: Termux идёт напрямую (GitHub с мобильной сети не открывается) — проверка с сети оператора")
-        if iface:
-            print(where)
+        # Обратный случай тоже проговариваем: по логу должно быть видно, с какой
+        # сети шла проверка, а не «наверное, напрямую».
+        print(f"сеть: Termux идёт напрямую — {reason}")
     elif args.foreign_only:
         print("сеть: зарубежный раннер GitHub Actions — собираю только иностранные серверы")
     elif in_actions:
