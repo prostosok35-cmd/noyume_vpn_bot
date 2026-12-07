@@ -70,10 +70,6 @@ REGULAR_SOURCES = (
 )
 
 UDP_SCHEMES = ("hysteria2", "hy2", "tuic")
-# Мобильные операторы РФ режут нестандартные порты сильнее всего, поэтому пул
-# держим на 443/80 и классике Cloudflare (2053/2083/2087/2096) + 8443, только TCP.
-# Нестандартные порты — запас: в порядке они идут последними.
-MOBILE_PORTS = (443, 80, 8443, 2053, 2083, 2087, 2096)
 # SNI российских сайтов из белых списков операторов: такой TLS пропускают
 # всегда. Google/YouTube в РФ замедляют, поэтому они идут вторым эшелоном.
 RU_SNI = (
@@ -508,8 +504,8 @@ def is_reality(item: dict[str, Any]) -> bool:
 
 
 def is_mobile(item: dict[str, Any]) -> bool:
-    """Что имеет шанс работать на мобильном операторе РФ: TCP на мобильном порту."""
-    return item["port"] in MOBILE_PORTS and item["scheme"] not in UDP_SCHEMES
+    """Оставляем TCP-конфиги на любых портах; UDP не проверяем этим чекером."""
+    return item["scheme"] not in UDP_SCHEMES
 
 
 # Подписи, по которым видно, что сервер российский. В подписке такие не нужны:
@@ -1419,7 +1415,8 @@ async def _run_inner(args: argparse.Namespace) -> int:
     pool_loaded = bool(args.fresh)
     if not args.fresh:
         pool_white, pool_regular, pool_loaded = await fetch_pool(url, token)
-        # Старый пул тоже чистим: всё, что не 443/80 или UDP, больше не держим.
+        # Старый пул тоже чистим: держим только TCP (на любых портах),
+        # UDP-конфиги чекер не проверяет и из пула больше не держим.
         # В ручном режиме --foreign-only белые из пула выбрасываются (их
         # приносит телефон), поэтому и не перепроверяем: это лишние проверки.
         pool_items = (
