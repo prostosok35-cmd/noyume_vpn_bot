@@ -1374,6 +1374,23 @@ async def _why_singbox(binary: str, outbound: dict[str, Any]) -> tuple[bool, str
 CONTROL_HOSTS = (("ya.ru", 443), ("mail.ru", 443))
 
 
+SUBSCRIPTION_UAS = ("curl/8", "Mozilla/5.0")
+# Подписки вроде vpreal.link привязаны к устройству: настоящие конфиги они
+# отдают только запросу с заголовком x-hwid, а каждый новый идентификатор
+# считается ещё одним устройством и занимает слот в лимите (ответ — «Превышен
+# лимит устройств»). Поэтому чужой x-hwid не подставляем: лучше проверить
+# адрес узла через --why-host, чем молча израсходовать слот пользователя.
+
+
+def _decoy_uri(uri: str) -> bool:
+    """Заглушка вместо конфига: 0.0.0.0, localhost или порт 1."""
+    item = parse_uri(uri)
+    if not item:
+        return True
+    host = str(item["host"]).lower()
+    return host in ("0.0.0.0", "127.0.0.1", "localhost", "::1") or int(item["port"]) == 1
+
+
 async def _subscription_uris(link: str, limit: int) -> list[str]:
     """Конфиги из ссылки на подписку: качаем через прокси, проверяем напрямую.
 
@@ -1386,27 +1403,35 @@ async def _subscription_uris(link: str, limit: int) -> list[str]:
     status = 0
     body = ""
     try:
-        async with aiohttp.ClientSession(
-            connector=site_connector(), headers={"User-Agent": "Mozilla/5.0"}
-        ) as session:
-            async with session.get(
-                link, proxy=proxy, timeout=SOURCE_TIMEOUT
-            ) as response:
-                status = response.status
-                if status == 200:
-                    body = await response.text(errors="replace")
+        async with aiohttp.ClientSession(connector=site_connector()) as session:
+            # Сервисы подписок часто отдают 502 браузерному User-Agent и файл —
+            # клиентскому: vpreal.link так и делает. Пробуем по очереди.
+            for ua in SUBSCRIPTION_UAS:
+                async with session.get(
+                    link,
+                    proxy=proxy,
+                    headers={"User-Agent": ua},
+                    timeout=SOURCE_TIMEOUT,
+                ) as response:
+                    status = response.status
+                    if status == 200:
+                        body = await response.text(errors="replace")
+                        break
     except Exception as exc:  # noqa: BLE001 — ссылка могла не открыться
         print(f"подписка не открылась: {type(exc).__name__}")
         return []
     if status != 200:
         print(f"подписка не открылась: HTTP {status}")
         return []
-    uris = [uri for uri in iter_config_uris(body) if parse_uri(uri)]
+    uris = [uri for uri in iter_config_uris(body) if not _decoy_uri(uri)]
     if not uris:
         print(
-            "по ссылке не подписка, а страница сайта (HTML) — конфигов в ней нет.\n"
-            "      Нужна ссылка, которая отдаёт файл со строками vless://… (её дают\n"
-            "      в панели сервиса или в клиенте), а не страница-приглашение."
+            "по ссылке нет конфигов: это либо страница сайта (HTML), либо\n"
+            "      подписка-заглушка 0.0.0.0:1 («App not supported»). Такие сервисы\n"
+            "      (например, vpreal.link) отдают узлы только своему приложению и\n"
+            "      считают каждый новый клиент отдельным устройством — подставляться\n"
+            "      под него мы не будем. Адрес узла можно проверить без подписки:\n"
+            "      --why-host адрес:порт [sni]"
         )
         return []
     print(f"подписка: {len(uris)} конфигов")
