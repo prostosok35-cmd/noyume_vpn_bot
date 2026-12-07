@@ -1578,14 +1578,17 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     return 0
 
 
-async def direct_gate(items: list[dict[str, Any]]) -> bool:
-    """Стоит ли вообще проверять с этой сети: жив ли прямой путь.
+async def direct_gate(items: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Какие адреса пула сеть реально пропускает: None — нет прямого выхода.
 
     Сайт, кандидаты и отправка идут через прокси VPN-клиента, а проверка
     конфигов — всегда напрямую через оператора: в этом её смысл. Поэтому
     сначала два дешёвых вопроса: выпускают ли Termux в сеть вообще (Яндекс)
-    и открывается ли хоть один адрес пула. Если нет — прогон даст только
-    502 за двадцать минут и ничего не опубликует.
+    и до каких адресов пула он дотягивается.
+
+    Проверяем весь пул, а не первые двенадцать: при блокировках сеть пускает
+    только белый список (российские адреса), а они стоят в пуле в конце.
+    Раньше прогон останавливался на первых зарубежных и не видел их вовсе.
     """
     sem = asyncio.Semaphore(4)
     control = await asyncio.gather(
@@ -1603,18 +1606,23 @@ async def direct_gate(items: list[dict[str, Any]]) -> bool:
             "   VPN-клиента (или телефон не на мобильных данных). Пока это не так,\n"
             "   все конфиги получат 502 — прогон не запускаю, пул не трогаю."
         )
-        return False
+        return None
     if not items:
-        return True
-    reachable = await prefilter(items[:12], 16, 5.0, "пул: прямой путь")
+        return []
+    reachable = await prefilter(items, 32, 5.0, "пул: прямой путь")
     if not reachable:
         print(
-            "ни один адрес пула напрямую не открывается — оператор пропускает\n"
-            "   только белый список. Проверять с этой сети нечего: нужны конфиги\n"
-            "   на адресах, которые оператор пускает. Прогон не запускаю, пул не трогаю."
+            "из пула ни один адрес не открывается — оператор пропускает только\n"
+            "   белый список. Пул пропускаю, собираю заново из источников: там\n"
+            "   могут быть адреса, которые эта сеть всё-таки пускает."
         )
-        return False
-    return True
+        return []
+    if len(reachable) < len(items):
+        print(
+            f"проверяю {len(reachable)} из {len(items)}: остальные сеть не пускает,"
+            " они всё равно дали бы 502."
+        )
+    return reachable
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -1869,9 +1877,11 @@ async def _run_inner(args: argparse.Namespace) -> int:
             f"{str(item['host']).lower()}:{item['port']}"
             for item in pool_items + pool_regular_items
         }
-        # Прежде чем тратить бюджет: есть ли прямой путь вообще.
-        if not await direct_gate(pool_items):
+        # Прежде чем тратить бюджет: до каких адресов пула есть прямой путь.
+        reachable_pool = await direct_gate(pool_items)
+        if reachable_pool is None:
             return 3
+        pool_items = reachable_pool
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
         # на стороне Actions не выбивал рабочие серверы из подписки.
         white_alive = await check_pool(
