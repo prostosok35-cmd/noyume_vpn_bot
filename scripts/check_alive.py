@@ -962,6 +962,23 @@ RU_PROBE_NODES = (
 )
 
 
+def node_connected(value: Any) -> bool | None:
+    """Установил ли узел check-host TCP-соединение.
+
+    Успех приходит как [{"address": ..., "time": ...}], а не как None:
+    прежняя проверка `value[0] is None` не считала успехом ничего, поэтому
+    «узлы РФ не видят» срабатывало на каждом адресе, и фильтр по России молча
+    не работал. None — узел ещё не ответил; это не отказ, и такой адрес нельзя
+    выбрасывать из пула.
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    first = value[0]
+    if isinstance(first, dict):
+        return "time" in first and "error" not in first
+    return False
+
+
 async def ru_reachability(
     items: list[dict[str, Any]], concurrency: int = 4, limit: int = 48
 ) -> dict[str, int]:
@@ -1001,12 +1018,11 @@ async def ru_reachability(
                             result = await response.json()
                         if result and all(value is not None for value in result.values()):
                             break
-                    seen = sum(
-                        1
-                        for value in (result or {}).values()
-                        if isinstance(value, list) and value and value[0] is None
-                    )
-                    return hostport, seen
+                    flags = [node_connected(value) for value in (result or {}).values()]
+                    # Хотя бы один узел не ответил — данных нет, адрес не трогаем.
+                    if not flags or any(flag is None for flag in flags):
+                        return hostport, -1
+                    return hostport, sum(1 for flag in flags if flag)
                 except Exception:  # noqa: BLE001 — внешний сервис, не повод падать
                     return hostport, -1
 
@@ -1229,19 +1245,44 @@ async def diag_site(url: str, token: str) -> int:
     proxy = control_proxy()
     if proxy:
         print(f"сайт проверяю через прокси {proxy}")
+    timeout = aiohttp.ClientTimeout(total=25, connect=12, sock_read=12)
     try:
-        timeout = aiohttp.ClientTimeout(total=25, connect=12, sock_read=12)
         async with aiohttp.ClientSession(
             timeout=timeout, connector=site_connector(), proxy=proxy
         ) as session:
             async with session.get(url, headers={"x-alive-token": token}) as response:
                 status = response.status
                 body = await response.text()
-        print(f"GET /alive по IPv4: HTTP {status} {body[:160]}")
-        return 0 if status == 200 else 1
+            print(f"GET /alive по IPv4: HTTP {status} {body[:160]}")
+            if status != 200:
+                if status == 403:
+                    print(
+                        "токен не совпадает с ALIVE_TOKEN сайта. Одно и то же значение "
+                        "должно быть в трёх местах: Sites → Secrets, GitHub Actions → "
+                        "Secrets и secrets/alive-token.txt (телефон берёт его при --update)."
+                    )
+                return 1
+            # Кандидаты — вторая половина той же связи: без них проверять нечего,
+            # и прогон закончится «живых нет», хотя сеть и сайт в порядке.
+            async with session.get(
+                candidates_url(url), headers={"x-alive-token": token}
+            ) as response:
+                c_status = response.status
+                data = await response.json(content_type=None)
+        white = len(data.get("white") or []) if isinstance(data, dict) else 0
+        regular = len(data.get("regular") or []) if isinstance(data, dict) else 0
+        print(f"GET /candidates: HTTP {c_status}, белых {white}, обычных {regular}")
     except Exception as exc:  # noqa: BLE001 — диагностика, а не проверка
-        print(f"GET /alive по IPv4: не дошёл ({type(exc).__name__})")
+        print(f"запрос к сайту не дошёл ({type(exc).__name__})")
         return 1
+    if not white:
+        print(
+            "кандидатов нет — проверять нечего: прогон закончится «живых нет», "
+            "даже если сеть и сайт работают."
+        )
+        return 1
+    print("итог: сайт, токен и кандидаты в порядке — можно запускать проверку")
+    return 0
 
 
 async def run(args: argparse.Namespace) -> int:

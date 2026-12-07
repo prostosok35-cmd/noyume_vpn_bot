@@ -27,7 +27,7 @@
 # другой токен.
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
 #   bash scripts/termux_check.sh --publish # дослать отложенный список (сеть пропадала)
-#   bash scripts/termux_check.sh --check   # 15 секунд: доходит ли телефон до сайта
+#   bash scripts/termux_check.sh --check   # 20 секунд: сайт, токен и кандидаты
 #   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN или NOYUME_PROXY)
 #
 # VPN на телефоне можно не выключать. Включите в VPN-клиенте раздельное

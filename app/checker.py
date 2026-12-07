@@ -145,14 +145,30 @@ class Checker:
             return ok, latency, error
 
     async def _probe(self, port: int) -> tuple[bool, int | None, str | None]:
-        """HTTP-запрос через локальный прокси и очередь резервных адресов."""
+        """HTTP-запрос через локальный прокси и очередь резервных адресов.
+
+        timeout — это бюджет на всю проверку, а не на каждый адрес: таймаут
+        aiohttp действует на запрос, поэтому раньше мёртвый конфиг занимал
+        2×timeout (а с повтором — 4×timeout) и очередь кандидатов таяла
+        втрое быстрее, чем обещает --timeout.
+        """
         session = await self._get_session()
         proxy = f"http://127.0.0.1:{port}"
         last_error = "нет ответа"
+        deadline = time.monotonic() + self.timeout
         for url in CHECK_URLS:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                last_error = "таймаут"
+                break
             try:
                 attempt = time.monotonic()
-                async with session.get(url, proxy=proxy, allow_redirects=False) as response:
+                async with session.get(
+                    url,
+                    proxy=proxy,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=remaining),
+                ) as response:
                     await response.read()
                     if response.status in (200, 204, 301, 302):
                         return True, int((time.monotonic() - attempt) * 1000), None
