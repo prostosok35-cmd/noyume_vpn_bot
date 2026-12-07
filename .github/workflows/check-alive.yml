@@ -39,10 +39,10 @@ jobs:
     timeout-minutes: 20
     env:
       ALIVE_URL: https://noyume-vpn-90fo5n.freebuff.site/alive
-      # Тот же токен, что ALIVE_TOKEN у воркера. Лучше задать секретом
-      # репозитория (Settings → Secrets → ALIVE_TOKEN) и секретом сайта:
-      # значение из репозитория видно всем, у кого есть доступ к коду.
-      ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN || 'q7w2e9r4t1y6u3i8o5p0a2s4' }}
+      # Тот же токен, что ALIVE_TOKEN у воркера: секрет репозитория
+      # (Settings → Secrets and variables → Actions → ALIVE_TOKEN) и
+      # секрет сайта (Sites → Secrets → ALIVE_TOKEN). Хардкода в коде нет.
+      ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN }}
       SINGBOX_BIN: /opt/sing-box/sing-box
     steps:
       - uses: actions/checkout@v4

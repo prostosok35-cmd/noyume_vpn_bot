@@ -14,8 +14,9 @@ import { qrcode } from "./qrcode.js";
 // неизменяемые ссылки — они лежат в D1 (таблица subs) и не пересекаются.
 const LEGACY_SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
 // Живые конфиги присылает GitHub Actions (scripts/check_alive.py) — приватный канал,
-// ничего не публикуется в открытые файлы. Токен тот же в .github/workflows/check-alive.yml.
-const ALIVE_TOKEN = "q7w2e9r4t1y6u3i8o5p0a2s4";
+// ничего не публикуется в открытые файлы. Токен — секрет сайта ALIVE_TOKEN
+// (Sites → Secrets); в репозитории он живёт тем же секретом (GitHub → Settings
+// → Secrets and variables → Actions → ALIVE_TOKEN) для check-alive.yml.
 // Если Actions молчит дольше этого срока — собираем список из источников, как раньше.
 // Проверенный Actions список живёт 3 суток. Даже подуставший проверенный пул
 // лучше свалки непроверенных конфигов: задержка или отказ Actions не должны
@@ -197,9 +198,9 @@ async function readJsonLimited(request, limit) {
   }
 }
 
-/** Токен служебных операций: секрет сайта важнее константы из репозитория. */
+/** Токен служебных операций: секрет сайта ALIVE_TOKEN. */
 function aliveToken(env) {
-  return (env && env.ALIVE_TOKEN) || ALIVE_TOKEN;
+  return (env && env.ALIVE_TOKEN) || "";
 }
 
 // Внешний запуск проверки конфигов. С конца октября 2026 GitHub массово
