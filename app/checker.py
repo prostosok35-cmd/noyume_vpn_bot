@@ -50,9 +50,57 @@ def log_tail(path: str, limit: int = 200) -> str:
     return ""
 
 
+# Отпечатки uTLS, которые есть в sing-box. Клиенты и подписки пишут свои
+# метки вроде «hellofirefox_120» — с ними sing-box не стартует («unknown
+# fingerprint»), и рабочий узел в проверке считается мёртвым. Reality
+# принимает любой ClientHello, поэтому меняем метку на ближайшую известную.
+SINGBOX_FINGERPRINTS = {
+    "chrome",
+    "firefox",
+    "safari",
+    "ios",
+    "android",
+    "edge",
+    "360",
+    "qq",
+    "random",
+    "randomized",
+}
+
+
+def _fingerprint(value: Any) -> str:
+    name = str(value or "").lower()
+    if name in SINGBOX_FINGERPRINTS:
+        return name
+    for known in ("firefox", "safari", "ios", "android", "edge", "360", "qq"):
+        if known in name:
+            return known
+    return "chrome"
+
+
+def _singbox_outbound(outbound: dict[str, Any]) -> dict[str, Any]:
+    tls = outbound.get("tls")
+    if not isinstance(tls, dict):
+        return outbound
+    utls = tls.get("utls")
+    if not isinstance(utls, dict) or not utls.get("fingerprint"):
+        return outbound
+    fixed = _fingerprint(utls["fingerprint"])
+    if fixed == utls["fingerprint"]:
+        return outbound
+    out = dict(outbound)
+    tls_copy = dict(tls)
+    utls_copy = dict(utls)
+    utls_copy["fingerprint"] = fixed
+    tls_copy["utls"] = utls_copy
+    out["tls"] = tls_copy
+    return out
+
+
 def build_config(
     outbound: dict[str, Any], port: int, log_level: str = "error"
 ) -> dict[str, Any]:
+    outbound = _singbox_outbound(outbound)
     return {
         "log": {"level": log_level, "timestamp": True},
         "inbounds": [
