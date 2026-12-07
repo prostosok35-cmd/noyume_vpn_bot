@@ -30,6 +30,7 @@
 #   bash scripts/termux_check.sh --check   # 20 секунд: сайт, токен и кандидаты
 #   bash scripts/termux_check.sh --why     # почему белые не проходят: TCP, TLS по SNI
 #   bash scripts/termux_check.sh --why-uri 'vless://…'  # то же для одного конфига
+#   bash scripts/termux_check.sh --why-uri 'https://…'  # или для подписки (до 5)
 #   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN или NOYUME_PROXY)
 #
 # VPN на телефоне можно не выключать. Включите в VPN-клиенте раздельное

@@ -1374,6 +1374,47 @@ async def _why_singbox(binary: str, outbound: dict[str, Any]) -> tuple[bool, str
 CONTROL_HOSTS = (("ya.ru", 443), ("mail.ru", 443))
 
 
+async def _subscription_uris(link: str, limit: int) -> list[str]:
+    """Конфиги из ссылки на подписку: качаем через прокси, проверяем напрямую.
+
+    Подписка — это файл со строками конфигов; страницы-приглашения сервисов
+    (HTML) их не содержат, и об этом надо сказать прямо, а не молча ничего
+    не проверять и объявить сеть виноватой.
+    """
+    proxy = control_proxy()
+    print(f"качаю подписку через {proxy or 'прямое соединение'}")
+    status = 0
+    body = ""
+    try:
+        async with aiohttp.ClientSession(
+            connector=site_connector(), headers={"User-Agent": "Mozilla/5.0"}
+        ) as session:
+            async with session.get(
+                link, proxy=proxy, timeout=SOURCE_TIMEOUT
+            ) as response:
+                status = response.status
+                if status == 200:
+                    body = await response.text(errors="replace")
+    except Exception as exc:  # noqa: BLE001 — ссылка могла не открыться
+        print(f"подписка не открылась: {type(exc).__name__}")
+        return []
+    if status != 200:
+        print(f"подписка не открылась: HTTP {status}")
+        return []
+    uris = [uri for uri in iter_config_uris(body) if parse_uri(uri)]
+    if not uris:
+        print(
+            "по ссылке не подписка, а страница сайта (HTML) — конфигов в ней нет.\n"
+            "      Нужна ссылка, которая отдаёт файл со строками vless://… (её дают\n"
+            "      в панели сервиса или в клиенте), а не страница-приглашение."
+        )
+        return []
+    print(f"подписка: {len(uris)} конфигов")
+    count = max(1, min(limit, len(uris)))
+    step = max(1, len(uris) // count)
+    return [uris[index * step] for index in range(count) if index * step < len(uris)]
+
+
 async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     """Почему белые не проходят: адрес, SNI и настоящая строка sing-box.
 
@@ -1405,8 +1446,23 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     picks: list[str] = []
     white: list[str] = []
     if single:
-        picks = [single]
-        print("разбираю указанный конфиг")
+        lower = single.lower()
+        if lower.startswith(("http://", "https://")):
+            picks = await _subscription_uris(single, max(1, args.why or 5))
+            if not picks:
+                return 1
+            print(f"разбираю {len(picks)} конфигов из подписки")
+        elif parse_uri(single):
+            picks = [single]
+            print("разбираю указанный конфиг")
+        else:
+            print(
+                "не понял ссылку: нужен сам конфиг, а не сайт.\n"
+                "      В Happ откройте профиль → «⋮» → «Поделиться»: он скопирует\n"
+                "      ссылку вида vless://… — её и вставляйте в --why-uri.\n"
+                "      Либо пришлите адрес сервера (host:порт) и SNI из профиля."
+            )
+            return 1
     else:
         white, _regular, _pool_ok = await fetch_pool(url, token)
         if not white:
@@ -1441,6 +1497,9 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
             white[index * step] for index in range(count) if index * step < len(white)
         ]
         print(f"разбираю {len(picks)} белых из пула ({len(white)})")
+    if not picks:
+        print("итог: ни одного конфига для проверки — разбирать нечего.")
+        return 1
     sem = asyncio.Semaphore(1)
     tcp_ok_n = tls_ok_n = tls_n = alive_n = checked = 0
     for index, uri in enumerate(picks, 1):
@@ -1468,6 +1527,9 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
         alive_n += int(worked)
         print(f"   sing-box: {text}")
     print()
+    if not checked:
+        print("итог: ни один конфиг не разобрался — проверять нечего.")
+        return 1
     if alive_n:
         print(f"итог: {alive_n} из {checked} работают — сеть их пропускает.")
         if alive_n < checked:
