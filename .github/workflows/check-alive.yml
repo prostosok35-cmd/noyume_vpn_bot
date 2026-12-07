@@ -72,6 +72,6 @@ jobs:
             --limit-white 120 \
             --limit-regular 100 \
             --max-checks-white 250 \
-            --max-checks-regular 200 \
+            --max-checks-regular 130 \
             --ru-probe-limit 24 \
             --budget-minutes 15

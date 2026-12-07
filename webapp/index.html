@@ -172,7 +172,29 @@
   if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor('#080c24'); tg.setBackgroundColor && tg.setBackgroundColor('#080c24'); } catch (e) {} }
 
   const initData = tg ? tg.initData || '' : '';
+  // Вне Telegram ключ ссылки привязан к этому устройству — так же, как в
+  // странице внутри воркера. Без X-Device-Id сервер выдавал ключ аккаунта
+  // без привязки, и устройства в мини-приложении не учитывались.
+  const deviceId = (() => {
+    try {
+      const key = 'noyume-device';
+      let value = localStorage.getItem(key);
+      if (!value) {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        value = Array.from(bytes, (b) => ('0' + b.toString(16)).slice(-2)).join('');
+        localStorage.setItem(key, value);
+      }
+      return value;
+    } catch (e) { return ''; }
+  })();
   const headers = initData ? { 'X-Telegram-Init-Data': initData } : {};
+  if (deviceId) headers['X-Device-Id'] = deviceId;
+  {
+    const names = { android: 'Android', ios: 'iPhone', tdesktop: 'Компьютер', macos: 'Mac', web: 'Браузер', weba: 'Браузер', webk: 'Браузер' };
+    const platform = tg && tg.platform ? String(tg.platform) : '';
+    headers['X-Device-Name'] = names[platform] || (platform ? platform.slice(0, 20) : 'Браузер');
+  }
   let data = null;
 
   const $ = (id) => document.getElementById(id);

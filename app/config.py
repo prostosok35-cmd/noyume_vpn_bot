@@ -14,6 +14,9 @@ def _urls(value: str) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
 
 
+# LEGACY: Python-сервис под будущий VPS, сейчас в бою Cloudflare Worker.
+# Актуальный список источников живёт в cloudflare/worker.js (WHITELIST_SOURCES)
+# и scripts/check_alive.py (WHITELIST_SOURCES) — правя источники, обновите все три.
 DEFAULT_SOURCES = [
     # igareck/vpn-configs-for-russia — автотест раз в 2-4 часа, 10 форматов.
     # Берём только списки под белые списки РФ.
@@ -24,6 +27,9 @@ DEFAULT_SOURCES = [
     "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
     "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
+    "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/white_sni_ru.txt",
+    "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
+    "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
     "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
     "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
 ]

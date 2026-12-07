@@ -264,17 +264,29 @@ async function dispatchCheck(env, force) {
   }
 }
 
+/** Когда таблица пула обновлялась в последний раз. null — таблицы нет или D1 не ответил. */
+async function tableAge(env, table) {
+  try {
+    const row = await env.DB.prepare("SELECT updated_at FROM " + table + " WHERE id = 1").first();
+    const updated = Number(row && row.updated_at) || 0;
+    return updated || null;
+  } catch (e) {
+    return null;
+  }
+}
+
 /** Пул старше 50 минут — запускаем проверку в фоне, ответ не задерживаем. */
 async function refreshIfStale(env) {
   if (!env || !env.DB) return;
-  try {
-    const row = await env.DB.prepare("SELECT updated_at FROM alive WHERE id = 1").first();
-    const updated = Number(row && row.updated_at) || 0;
-    if (Date.now() - updated < REFRESH_EVERY_MS) return;
-    await dispatchCheck(env, false);
-  } catch (e) {
-    /* таблицы ещё нет — просто ждём первого ручного прогона */
-  }
+  // Actions обновляет только свой пул (alive), телефонный (alive_phone) — Termux.
+  // Решает свежесть alive, но если этой таблицы ещё нет (первый прогон) или D1
+  // не ответил, смотрим телефонный пул: так отсутствие таблицы больше не
+  // блокирует запуск проверки навсегда.
+  const auto = await tableAge(env, "alive");
+  const phone = await tableAge(env, "alive_phone");
+  const freshest = auto !== null ? auto : phone;
+  if (freshest !== null && Date.now() - freshest < REFRESH_EVERY_MS) return;
+  await dispatchCheck(env, false);
 }
 
 /** Случайный ключ подписки: 128 бит в hex, угадать нельзя. */
@@ -376,7 +388,8 @@ function deviceId(request) {
 /** Понятная подпись устройства: «iPhone», «Android», «Desktop» от Telegram. */
 function deviceLabel(request) {
   const raw = (request.headers.get("X-Device-Name") || "").trim();
-  return /^[\w .()\-]{1,40}$/.test(raw) ? raw : "";
+  // Буквы любых алфавитов: страница присылает «Компьютер»/«Браузер».
+  return /^[\p{L}\p{N} .()\-]{1,40}$/u.test(raw) ? raw : "";
 }
 
 // Схему создаём один раз на изолят: DDL на каждом запросе — лишние запросы к D1.
@@ -1263,27 +1276,42 @@ async function fetchSource(url) {
  * GitHub доступен — воркер скачивает источники сам и отдаёт их телефону.
  * Порядок источников сохраняется: свежее и проверенное остаётся в начале.
  */
-async function gatherCandidates(sources, limit) {
+const CANDIDATES_TTL_SEC = 600;
+// Сколько URI берём с одного источника: 12 белых списков по 200 = 2400.
+const CANDIDATES_PER_SOURCE = 200;
+const CANDIDATES_WHITE_LIMIT = 2400;
+const CANDIDATES_REGULAR_LIMIT = 2000;
+
+// У каждого источника своя квота, внутри квоты — сначала самые перспективные
+// для сети оператора.
+async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURCE) {
   const seen = new Set();
   const out = [];
   const lists = await Promise.all(sources.map(fetchSource));
   for (const list of lists) {
+    // У каждого источника своя квота: раньше общий лимит выбирался в порядке
+    // списка, и белые списки из его конца не доходили до телефона вообще.
+    const fresh = [];
     for (const uri of list) {
       const item = endpointOf(uri);
       if (!item || isPrivateHost(item.host)) continue;
       const key = (item.host + ":" + item.port).toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push(uri);
+      fresh.push({ uri: uri, item: item });
+      if (fresh.length >= perSource) break;
+    }
+    // Внутри источника первыми идут самые перспективные для сети оператора:
+    // 443/80, SNI из белых списков РФ, Reality. Обрезка квоты тогда отсеивает
+    // хвост, а не случайные строки из начала.
+    fresh.sort((a, b) => mobileScore(a.item) - mobileScore(b.item));
+    for (const entry of fresh) {
+      out.push(entry.uri);
       if (out.length >= limit) return out;
     }
   }
   return out;
 }
-
-const CANDIDATES_TTL_SEC = 600;
-const CANDIDATES_WHITE_LIMIT = 1500;
-const CANDIDATES_REGULAR_LIMIT = 1500;
 
 async function candidatePayload(ctx) {
   const key = new Request("https://noyume.internal/candidates");
@@ -1715,8 +1743,11 @@ async function clearAliveTable(env, table) {
 async function servers(base, env) {
   // Свежий проверенный список важнее сборки «на глаз»: в нём только рабочие серверы.
   const alive = await readAlive(env);
-  if (alive) return alive.items;
-  return serversFromSources(base);
+  if (alive) {
+    return { items: alive.items, checked: alive.checked, updated_at: alive.updated_at };
+  }
+  const items = await serversFromSources(base);
+  return { items: items, checked: 0, updated_at: Date.now() };
 }
 
 async function serversFromSources(base) {
@@ -1774,7 +1805,8 @@ function buildSubscription(items) {
 }
 
 async function payload(request, base, env) {
-  const items = await servers(base, env);
+  const pool = await servers(base, env);
+  const items = pool.items;
   const account = await verifiedTelegram(request, env);
   const device = deviceId(request);
 
@@ -1814,7 +1846,11 @@ async function payload(request, base, env) {
     demo: false,
     mode: "cloudflare",
     interval_min: UPDATE_INTERVAL_MIN,
-    stats: { alive: items.length, checked: 0, updated_at: new Date().toISOString() },
+    stats: {
+      alive: items.length,
+      checked: pool.checked,
+      updated_at: new Date(pool.updated_at).toISOString(),
+    },
     servers: items.map((item) => ({
       name: item.name,
       scheme: item.scheme,
@@ -2209,7 +2245,7 @@ export default {
           headers: { "Content-Type": "text/plain; charset=utf-8" },
         });
       }
-      const items = await servers(base, env);
+      const items = (await servers(base, env)).items;
       if (!items.length) {
         return new Response("# серверы ещё собираются, попробуйте через пару минут\n", {
           status: 503,

@@ -855,12 +855,16 @@ async def candidate_uris(
 def select_candidates(
     uris: list[str], skip_hosts: set[str], offset_hours: int = 0
 ) -> list[dict[str, Any]]:
-    """Кандидаты в нужном порядке, без хостов из пула и без мобильного мусора.
+    """Кандидаты в нужном порядке, без серверов из пула и без мобильного мусора.
 
     Свежие конфиги лежат в начале каждого источника, но быстро вымирают и они же
     занимали все проверки. Поэтому половина идёт из головы (там шанс выше),
     а вторая половина — ротацией по хвосту раз в час: так за несколько прогонов
     просматривается весь список, а не одни и те же строки.
+
+    skip_hosts — это ключи host:port. Раньше дедуп шёл по голому хосту, и второй
+    рабочий конфиг того же хоста (другой порт/SNI) терялся, хотя он может
+    проходить там, где первый режется.
     """
     seen: set[str] = set()
     parsed: list[dict[str, Any]] = []
@@ -869,9 +873,11 @@ def select_candidates(
         if not item or not is_mobile(item):
             continue
         host = str(item["host"]).lower()
-        if host in skip_hosts or host in seen:
+        key = f"{host}:{item['port']}"
+        # Голый хост в skip_hosts — совместимость со старым форматом пула.
+        if key in skip_hosts or host in skip_hosts or key in seen:
             continue
-        seen.add(host)
+        seen.add(key)
         parsed.append(item)
 
     if not parsed:
@@ -1012,23 +1018,41 @@ async def ru_reachability(
 
 
 def reorder_by_ru(
-    alive: list[dict[str, Any]], reach: dict[str, int]
+    alive: list[dict[str, Any]], reach: dict[str, int], drop_unreachable: bool = True
 ) -> list[dict[str, Any]]:
-    """Сначала адреса, которые видят с РФ; недоступные — в конец.
+    """Сначала адреса, которые видят с РФ; невидимые — вон из списка.
 
-    Если API не ответил ни по одному адресу, порядок не трогаем: без данных
-    лучше прежний список, чем случайная перестановка.
+    Если API не ответил ни по одному адресу, порядок и состав не трогаем: без
+    данных лучше прежний список, чем случайная перестановка.
+
+    Когда узлы РФ ответили и ни один из них не видит адрес, с российской сети он
+    не открывается — держать его в пуле бессмысленно: проверка из зарубежного
+    раннера доказала только существование сервера, а не проходимость ТСПУ.
+    Адреса, по которым check-host молчит, остаются (known.get(..., 1) != 0).
     """
     known = {hp: seen for hp, seen in reach.items() if seen >= 0}
     if not any(seen > 0 for seen in known.values()):
         return alive
 
-    def key(entry: dict[str, Any]) -> tuple[int, int]:
+    def hostport(entry: dict[str, Any]) -> str:
         item = entry["parsed"]
-        hp = f"{item['host']}:{item['port']}"
+        return f"{item['host']}:{item['port']}"
+
+    kept = alive
+    if drop_unreachable:
+        kept = [entry for entry in alive if known.get(hostport(entry), 1) != 0]
+        dropped = len(alive) - len(kept)
+        if dropped:
+            print(
+                f"узлы РФ не видят {dropped} адресов — убираю их из пула: "
+                "с российской сети они не открываются"
+            )
+
+    def key(entry: dict[str, Any]) -> tuple[int, int]:
+        hp = hostport(entry)
         return (0 if known.get(hp, 0) > 0 else 1, -known.get(hp, 0))
 
-    return sorted(alive, key=key)
+    return sorted(kept, key=key)
 
 
 async def post_json(
@@ -1410,7 +1434,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
             if args.skip_foreign
             else [item for item in parse_many(pool_regular) if is_mobile(item)]
         )
-        pool_hosts = {str(item["host"]).lower() for item in pool_items + pool_regular_items}
+        pool_hosts = {
+            f"{str(item['host']).lower()}:{item['port']}"
+            for item in pool_items + pool_regular_items
+        }
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
         # на стороне Actions не выбивал рабочие серверы из подписки.
         white_alive = await check_pool(
