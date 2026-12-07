@@ -39,9 +39,13 @@ jobs:
     timeout-minutes: 20
     env:
       ALIVE_URL: https://noyume-vpn-90fo5n.freebuff.site/alive
-      # Тот же токен, что ALIVE_TOKEN у воркера: секрет репозитория
-      # (Settings → Secrets and variables → Actions → ALIVE_TOKEN) и
-      # секрет сайта (Sites → Secrets → ALIVE_TOKEN). Хардкода в коде нет.
+      # Тот же токен, что ALIVE_TOKEN у воркера (Sites → Secrets →
+      # ALIVE_TOKEN). Если секрет репозитория (Settings → Secrets and
+      # variables → Actions → ALIVE_TOKEN) создан — он в приоритете;
+      # если нет, шаг «Проверить и опубликовать» читает токен из
+      # secrets/alive-token.txt — копия секрета сайта, которая лежит
+      # в репозитории и приезжает вместе с checkout. Благодаря этому
+      # прогон не падает из-за незаполненного секрета репозитория.
       ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN }}
       SINGBOX_BIN: /opt/sing-box/sing-box
     steps:
@@ -68,6 +72,13 @@ jobs:
 
       - name: Проверить и опубликовать
         run: |
+          # Секрет репозитория в приоритете; нет — берём токен из файла
+          # в репозитории, чтобы публикация работала без ручных шагов.
+          if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
+            ALIVE_TOKEN="$(head -n1 secrets/alive-token.txt | tr -d '[:space:]')"
+            export ALIVE_TOKEN
+            echo "ALIVE_TOKEN взят из secrets/alive-token.txt"
+          fi
           python scripts/check_alive.py \
             --limit-white 120 \
             --limit-regular 100 \

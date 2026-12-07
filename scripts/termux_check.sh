@@ -57,6 +57,23 @@ set -euo pipefail
 ALIVE_URL="${ALIVE_URL:-https://noyume-vpn-90fo5n.freebuff.site/alive}"
 REPO_DIR="${REPO_DIR:-$HOME/noyume_vpn_bot}"
 INTERVAL="${INTERVAL:-1800}"
+# Жёсткий потолок одного прогона: --budget-minutes 20 — внутренний бюджет
+# проверок, а сверху ещё время на публикацию, туннель и повторы сети.
+# Если чекер всё-таки зависнет вне бюджетной логики, обрываем его сами,
+# чтобы --loop не стоял вечно. Переопределение: RUN_TIMEOUT=3600 …
+RUN_TIMEOUT="${RUN_TIMEOUT:-2100}"
+
+# timeout(1) есть в coreutils (в Termux обычно стоит), но если его нет —
+# запускаем без потолка, а не ломаем команду «timeout: not found».
+with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
 
 # HTTP-порт VPN-клиента (v2rayNG — 10809, Hiddify — 12334, Clash — 7890,
 # NekoBox — 2080). Нужен, чтобы сайт, кандидаты и GitHub открывались через
@@ -88,7 +105,7 @@ if [ "${1:-}" = "--update" ]; then
     local label="$1"
     shift
     echo "Обновляю код из GitHub ($label)..."
-    timeout 90 git -C "$REPO_DIR" \
+    with_timeout 90 git -C "$REPO_DIR" \
       -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 -c http.version=HTTP/1.1 \
       "$@" pull --ff-only
   }
@@ -215,7 +232,10 @@ run_once() {
   # --skip-foreign: зарубежные серверы с этой сети не открываются (TCP 443
   # закрыт), поэтому их перепроверка — это сотня гарантированных 502 и десять
   # минут ожидания. Их пул собирает Actions, телефон в него не лезет.
-  python "$REPO_DIR/scripts/check_alive.py" \
+  # with_timeout: если чекер зависнет вне бюджетной логики (сеть, sing-box),
+  # обрываем прогон сами — цикл --loop не должен висеть вечно.
+  rc=0
+  with_timeout "$RUN_TIMEOUT" python "$REPO_DIR/scripts/check_alive.py" \
     --singbox "$(command -v sing-box)" \
     --url "$ALIVE_URL" \
     --token "$ALIVE_TOKEN" \
@@ -231,11 +251,17 @@ run_once() {
     --no-ru-probe \
     --budget-minutes 20 \
     --pool-share 0.4 \
-    "${allow[@]}" || echo "прогон завершился с ошибкой — пул не тронут"
+    "${allow[@]}" || rc=$?
+  if [ "$rc" = 124 ]; then
+    echo "прогон остановлен: висел дольше $((RUN_TIMEOUT / 60)) мин — пул не тронут"
+  elif [ "$rc" != 0 ]; then
+    echo "прогон завершился с ошибкой — пул не тронут"
+  fi
   RUN_SECONDS=$(( $(date +%s) - started ))
 }
 
 if [ "${1:-}" = "--loop" ]; then
+  echo "цикл: прогон сейчас, дальше каждые $((INTERVAL / 60)) мин; потолок прогона — $((RUN_TIMEOUT / 60)) мин"
   while true; do
     run_once
     # Ждём до следующего окна с учётом того, сколько шёл прогон: иначе
@@ -243,6 +269,9 @@ if [ "${1:-}" = "--loop" ]; then
     wait_for=$(( INTERVAL - RUN_SECONDS ))
     [ "$wait_for" -lt 60 ] && wait_for=60
     echo "прогон занял $((RUN_SECONDS / 60)) мин, следующая проверка через $((wait_for / 60)) мин"
+    # Печатаем время следующего прогона: в тишине эти минуты выглядят
+    # как «Termux завис», хотя всё просто ждёт своего окна.
+    echo "(следующий прогон примерно в $(date -d "+${wait_for} seconds" '+%H:%M' 2>/dev/null || echo "+$((wait_for / 60)) мин"))"
     sleep "$wait_for"
   done
 else
