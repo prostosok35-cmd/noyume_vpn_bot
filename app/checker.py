@@ -50,9 +50,11 @@ def log_tail(path: str, limit: int = 200) -> str:
     return ""
 
 
-def build_config(outbound: dict[str, Any], port: int) -> dict[str, Any]:
+def build_config(
+    outbound: dict[str, Any], port: int, log_level: str = "error"
+) -> dict[str, Any]:
     return {
-        "log": {"level": "error", "timestamp": True},
+        "log": {"level": log_level, "timestamp": True},
         "inbounds": [
             {
                 "type": "mixed",

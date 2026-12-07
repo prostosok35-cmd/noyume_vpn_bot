@@ -28,6 +28,7 @@
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
 #   bash scripts/termux_check.sh --publish # дослать отложенный список (сеть пропадала)
 #   bash scripts/termux_check.sh --check   # 20 секунд: сайт, токен и кандидаты
+#   bash scripts/termux_check.sh --why     # почему белые не проходят: TCP, TLS по SNI
 #   bash scripts/termux_check.sh --update  # обновить код с GitHub (нужен VPN или NOYUME_PROXY)
 #
 # VPN на телефоне можно не выключать. Включите в VPN-клиенте раздельное
@@ -192,6 +193,19 @@ if [ "${1:-}" = "--publish" ] || [ "${1:-}" = "--check" ]; then
     --token "$ALIVE_TOKEN" \
     --origin phone \
     "$mode"
+  exit $?
+fi
+
+# Разбор «почему не проходит»: по нескольким белым конфигам из пула печатает
+# TCP, TLS по SNI и настоящую строку из лога sing-box. «HTTP 502» в прогоне —
+# это ответ локального sing-box («соединение не открылось»), а не ответ сервера.
+if [ "${1:-}" = "--why" ]; then
+  python "$REPO_DIR/scripts/check_alive.py" \
+    --url "$ALIVE_URL" \
+    --token "$ALIVE_TOKEN" \
+    --origin phone \
+    --singbox "$(command -v sing-box || echo sing-box)" \
+    --why "${2:-5}"
   exit $?
 fi
 

@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -36,7 +37,7 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.checker import Checker, build_config  # noqa: E402
+from app.checker import CHECK_URLS, Checker, build_config  # noqa: E402
 from app.parser import iter_config_uris, parse_uri  # noqa: E402
 
 # Те же источники, что в cloudflare/worker.js: список подписки потом собирает воркер.
@@ -653,14 +654,14 @@ async def _stop_singbox(proc: asyncio.subprocess.Process, tmpdir: str) -> None:
 
 
 async def _start_singbox(
-    binary: str, outbound: dict[str, Any]
+    binary: str, outbound: dict[str, Any], log_level: str = "error"
 ) -> tuple[asyncio.subprocess.Process, int, str] | None:
     """Поднять sing-box с локальным mixed-входом на одном конфиге."""
     port = _free_port()
     tmpdir = tempfile.mkdtemp(prefix="tunnel-")
     config_path = os.path.join(tmpdir, "config.json")
     with open(config_path, "w", encoding="utf-8") as handle:
-        json.dump(build_config(outbound, port), handle)
+        json.dump(build_config(outbound, port, log_level), handle)
     log_path = os.path.join(tmpdir, "singbox.log")
     with open(log_path, "wb") as log_file:
         proc = await asyncio.create_subprocess_exec(
@@ -1285,6 +1286,174 @@ async def diag_site(url: str, token: str) -> int:
     return 0
 
 
+async def _tls_probe(host: str, port: int, sni: str, timeout: float) -> tuple[bool, str]:
+    """Рукопожатие TLS с тем же SNI, что у конфига.
+
+    TCP-рукопожатие проходит и при блокировке по имени: ТСПУ рвёт уже TLS.
+    Поэтому отдельная проверка SNI отвечает на вопрос «режут адрес или имя».
+    """
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    started = time.monotonic()
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                host,
+                port,
+                ssl=ctx,
+                server_hostname=sni,
+                ssl_handshake_timeout=timeout,
+            ),
+            timeout=timeout,
+        )
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001 — закрытие уже ни на что не влияет
+            pass
+        return True, f"ок, {int((time.monotonic() - started) * 1000)} мс"
+    except asyncio.TimeoutError:
+        return False, "таймаут — пакеты до сервера не доходят"
+    except ConnectionResetError:
+        return False, "сброс на рукопожатии — так режет ТСПУ по SNI"
+    except ssl.SSLError as exc:
+        reason = str(exc.reason or exc).lower()
+        if "eof" in reason or "reset" in reason:
+            return False, "сброс на рукопожатии — так режет ТСПУ по SNI"
+        return False, f"TLS: {exc.reason or type(exc).__name__}"
+    except OSError as exc:
+        return False, f"сеть: {exc.strerror or type(exc).__name__}"
+
+
+def _log_reason(path: str) -> str:
+    """Содержательная строка лога sing-box: настоящая причина, а не «502»."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in reversed(text.splitlines()):
+        # Именно ERROR/WARN как слово: в «NOERROR» из DNS-лога их нет.
+        if re.search(r"\b(ERROR|WARN)\b", line):
+            return line.split("] ", 1)[-1][:200]
+    return ""
+
+
+async def _why_singbox(binary: str, outbound: dict[str, Any]) -> tuple[bool, str]:
+    """Один запрос через sing-box с отладочным логом: что именно не вышло."""
+    started = await _start_singbox(binary, outbound, log_level="debug")
+    if not started:
+        return False, "sing-box не запустился"
+    proc, port, tmpdir = started
+    status = "запрос не ушёл"
+    try:
+        timeout = aiohttp.ClientTimeout(total=14)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                CHECK_URLS[0],
+                proxy=f"http://127.0.0.1:{port}",
+                allow_redirects=False,
+            ) as response:
+                await response.read()
+                status = f"HTTP {response.status}"
+    except asyncio.TimeoutError:
+        status = "таймаут"
+    except aiohttp.ClientError as exc:
+        status = type(exc).__name__
+    # Пауза перед чтением лога: sing-box дописывает строку уже после ответа.
+    await asyncio.sleep(0.4)
+    reason = _log_reason(os.path.join(tmpdir, "singbox.log"))
+    await _stop_singbox(proc, tmpdir)
+    text = f"{status} · {reason}" if reason else status
+    return status.startswith("HTTP 2"), text
+
+
+async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
+    """Почему белые не проходят: адрес, SNI и настоящая строка sing-box.
+
+    «HTTP 502» — это ответ локального sing-box, а не сервера: он не смог
+    открыть соединение. Одинаковые 502 на всём пуле значат не «серверы
+    мертвы», а «до них не доходит сеть». Здесь видно, на каком шаге: TCP,
+    TLS по SNI или сам протокол.
+    """
+    white, _regular, _pool_ok = await fetch_pool(url, token)
+    if not white:
+        white = read_pool_cache()
+        if white:
+            print(f"пул с сайта недоступен — беру кеш прошлого прогона: {len(white)}")
+    if not white:
+        print("в пуле нет белых конфигов — разбирать нечего")
+        return 1
+    binary = shutil.which(args.singbox) or ""
+    if not binary:
+        print(f"sing-box не найден: {args.singbox}")
+        return 2
+    version = ""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        version = out.decode("utf-8", "replace").splitlines()[0][:80] if out else ""
+    except Exception:  # noqa: BLE001 — версия только для сведения
+        version = ""
+    if version:
+        print(version)
+    count = max(1, min(args.why, len(white)))
+    step = max(1, len(white) // count)
+    picks = [white[index * step] for index in range(count) if index * step < len(white)]
+    print(f"разбираю {len(picks)} белых из пула ({len(white)})")
+    sem = asyncio.Semaphore(1)
+    tcp_ok_n = tls_ok_n = tls_n = alive_n = checked = 0
+    for index, uri in enumerate(picks, 1):
+        item = parse_uri(uri)
+        if not item:
+            continue
+        checked += 1
+        tls = item["outbound"].get("tls") or {}
+        sni = str(tls.get("server_name") or "")
+        kind = "Reality" if tls.get("reality") else ("TLS" if tls else "без TLS")
+        head = f"{index}) {item['scheme']} · {item['host']}:{item['port']} · {kind}"
+        print(head + (f" · SNI {sni}" if sni else ""))
+        tcp_ok = await tcp_alive(str(item["host"]), int(item["port"]), 8.0, sem)
+        tcp_ok_n += int(tcp_ok)
+        print(f"   TCP: {'открыт' if tcp_ok else 'НЕ открывается'}")
+        if sni:
+            tls_n += 1
+            tls_ok, text = await _tls_probe(
+                str(item["host"]), int(item["port"]), sni, 10.0
+            )
+            tls_ok_n += int(tls_ok)
+            print(f"   TLS по SNI: {text}")
+        worked, text = await _why_singbox(binary, item["outbound"])
+        alive_n += int(worked)
+        print(f"   sing-box: {text}")
+    print()
+    if alive_n:
+        print(f"итог: {alive_n} из {checked} работают — сеть их пропускает.")
+        print("      Остальные отсеялись по причине из строк sing-box — так у мёртвых")
+        print("      конфигов и бывает; сеть тут ни при чём.")
+    elif tcp_ok_n == 0:
+        print("итог: TCP не открывается — оператор блокирует сами адреса.")
+        print("      Нужны конфиги на разрешённых (российских) адресах: другой код")
+        print("      проверки здесь ничего не изменит.")
+    elif tls_n and tls_ok_n == 0:
+        print("итог: TCP открыт, а TLS не прошёл ни на одном — до серверов сеть")
+        print("      доходит, но рукопожатие обрывается. Если те же конфиги работают")
+        print("      с другой сети (Wi-Fi, зарубежный сервер) — это блокировка по SNI,")
+        print("      и нужны свежие SNI из белого списка оператора. Если не работают")
+        print("      нигде — конфиги мёртвы, и дело не в сети.")
+    elif tls_n and tls_ok_n == tls_n:
+        print("итог: TCP и TLS проходят — дело в самом протоколе или конфиге,")
+        print("      причина в строке sing-box выше.")
+    else:
+        print("итог: часть адресов режется по TCP, часть по SNI — смотрите строки выше.")
+    return 0
+
+
 async def run(args: argparse.Namespace) -> int:
     """Обёртка: туннель до сайта (если он поднялся) гасится при любом выходе."""
     global _CHECKER
@@ -1321,6 +1490,10 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Быстрая диагностика сети: доходит ли телефон до самого сайта.
     if args.check_site:
         return await diag_site(url, token)
+
+    # Разбор белых конфигов: на каком шаге их режет сеть оператора.
+    if args.why:
+        return await diag_why(url, token, args)
 
 
     # Защита от «проверки через VPN». Включённый VPN заворачивает трафик Termux,
@@ -1732,6 +1905,8 @@ def main() -> int:
     parser.add_argument("--publish-pending", action="store_true")
     # --check-site: быстрая диагностика — доходит ли телефон до сайта
     parser.add_argument("--check-site", action="store_true")
+    # --why [N]: разобрать N белых конфигов из пула — TCP, TLS по SNI и лог sing-box
+    parser.add_argument("--why", nargs="?", type=int, const=5, default=0)
     # --no-tunnel: не поднимать прокси через конфиг, когда сайт режется по IP
     parser.add_argument("--no-tunnel", action="store_true")
     # --site-proxy: HTTP-порт VPN-клиента для сайта и источников (не для проверки!)
