@@ -1480,6 +1480,45 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     return 0
 
 
+async def direct_gate(items: list[dict[str, Any]]) -> bool:
+    """Стоит ли вообще проверять с этой сети: жив ли прямой путь.
+
+    Сайт, кандидаты и отправка идут через прокси VPN-клиента, а проверка
+    конфигов — всегда напрямую через оператора: в этом её смысл. Поэтому
+    сначала два дешёвых вопроса: выпускают ли Termux в сеть вообще (Яндекс)
+    и открывается ли хоть один адрес пула. Если нет — прогон даст только
+    502 за двадцать минут и ничего не опубликует.
+    """
+    sem = asyncio.Semaphore(4)
+    control = await asyncio.gather(
+        *(tcp_alive(host, port, 6.0, sem) for host, port in CONTROL_HOSTS)
+    )
+    state = ", ".join(
+        f"{host}:{'открыт' if ok else 'НЕ открывается'}"
+        for (host, _port), ok in zip(CONTROL_HOSTS, control)
+    )
+    print(f"прямой путь: {state}")
+    if not any(control):
+        print(
+            "прямого выхода у Termux нет — не открывается даже Яндекс.\n"
+            "   Значит проверка идёт не с сети оператора: Termux не исключён из\n"
+            "   VPN-клиента (или телефон не на мобильных данных). Пока это не так,\n"
+            "   все конфиги получат 502 — прогон не запускаю, пул не трогаю."
+        )
+        return False
+    if not items:
+        return True
+    reachable = await prefilter(items[:12], 16, 5.0, "пул: прямой путь")
+    if not reachable:
+        print(
+            "ни один адрес пула напрямую не открывается — оператор пропускает\n"
+            "   только белый список. Проверять с этой сети нечего: нужны конфиги\n"
+            "   на адресах, которые оператор пускает. Прогон не запускаю, пул не трогаю."
+        )
+        return False
+    return True
+
+
 async def run(args: argparse.Namespace) -> int:
     """Обёртка: туннель до сайта (если он поднялся) гасится при любом выходе."""
     global _CHECKER
@@ -1675,6 +1714,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
             f"{str(item['host']).lower()}:{item['port']}"
             for item in pool_items + pool_regular_items
         }
+        # Прежде чем тратить бюджет: есть ли прямой путь вообще.
+        if not await direct_gate(pool_items):
+            return 3
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
         # на стороне Actions не выбивал рабочие серверы из подписки.
         white_alive = await check_pool(
