@@ -1368,6 +1368,12 @@ async def _why_singbox(binary: str, outbound: dict[str, Any]) -> tuple[bool, str
     return status.startswith("HTTP 2"), text
 
 
+# Адреса, которые обязаны открываться с любой российской SIM. Без них вывод
+# «TCP не открывается» говорит не о конфигах, а о том, что Termux вообще не
+# выпускают в интернет (VPN-клиент без исключения Termux, Wi-Fi, авиарежим).
+CONTROL_HOSTS = (("ya.ru", 443), ("mail.ru", 443))
+
+
 async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     """Почему белые не проходят: адрес, SNI и настоящая строка sing-box.
 
@@ -1376,6 +1382,25 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     мертвы», а «до них не доходит сеть». Здесь видно, на каком шаге: TCP,
     TLS по SNI или сам протокол.
     """
+    control_sem = asyncio.Semaphore(2)
+    control = await asyncio.gather(
+        *(tcp_alive(host, port, 6.0, control_sem) for host, port in CONTROL_HOSTS)
+    )
+    state = ", ".join(
+        f"{host}:{'открыт' if ok else 'НЕ открывается'}"
+        for (host, _port), ok in zip(CONTROL_HOSTS, control)
+    )
+    print(f"контроль (обычные сайты): {state}")
+    if not any(control):
+        print(
+            "итог: у Termux нет прямого выхода в интернет — не открывается даже Яндекс.\n"
+            "      Значит проверка идёт не с сети оператора: Termux не исключён из\n"
+            "      VPN-клиента (раздельное туннелирование) или телефон не на мобильных\n"
+            "      данных. Конфиги тут ни при чём: выпустите Termux напрямую (выключите\n"
+            "      VPN целиком либо исключите Termux в клиенте), перезапустите Termux\n"
+            "      и повторите --why."
+        )
+        return 1
     white, _regular, _pool_ok = await fetch_pool(url, token)
     if not white:
         white = read_pool_cache()
@@ -1421,7 +1446,8 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
         tcp_ok = await tcp_alive(str(item["host"]), int(item["port"]), 8.0, sem)
         tcp_ok_n += int(tcp_ok)
         print(f"   TCP: {'открыт' if tcp_ok else 'НЕ открывается'}")
-        if sni:
+        # Без TCP рукопожатие всё равно не пройдёт — не тратим на него 10 с.
+        if tcp_ok and sni:
             tls_n += 1
             tls_ok, text = await _tls_probe(
                 str(item["host"]), int(item["port"]), sni, 10.0
