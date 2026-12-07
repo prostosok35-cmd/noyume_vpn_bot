@@ -1476,7 +1476,12 @@ async def _run_inner(args: argparse.Namespace) -> int:
             pos += take
             budget -= take
             checked += len(batch)
-            fresh = await check_items(checker, batch, f"новые · белые (до {pos}/{len(reachable)})")
+            fresh = await check_items(
+                checker,
+                batch,
+                f"новые · белые (до {pos}/{len(reachable)})",
+                retry=args.retry_fresh,
+            )
             fresh.sort(key=order_key)
             white_alive += fresh
         white_alive = white_alive[: args.limit_white]
@@ -1525,7 +1530,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
         )
         batch = reachable_regular[: args.max_checks_regular]
         checked += len(batch)
-        fresh_regular = await check_items(checker, batch, "новые · обычные")
+        fresh_regular = await check_items(
+            checker, batch, "новые · обычные", retry=args.retry_fresh
+        )
         fresh_regular.sort(key=order_key)
         regular_alive += fresh_regular[:need_regular]
 
@@ -1640,6 +1647,10 @@ def main() -> int:
     # 4 с, а не 2.5: TCP-рукопожатие до мобильного/далёкого узла с потерей
     # пакетов не укладывается в 2.5 с, и живой сервер отсекался ещё до sing-box.
     parser.add_argument("--prefilter-timeout", type=float, default=4.0)
+    # Повторные попытки для новых кандидатов (не для пула): с мобильной сети
+    # первый запрос часто упирается в таймаут, а со второго проходит. По
+    # умолчанию 0 — на сервере в этом нет нужды, телефон включает 1.
+    parser.add_argument("--retry-fresh", type=int, default=0)
     # Бюджет дорогих проверок трафиком (ступень 2).
     parser.add_argument("--max-checks-white", type=int, default=400)
     parser.add_argument("--max-checks-regular", type=int, default=120)
