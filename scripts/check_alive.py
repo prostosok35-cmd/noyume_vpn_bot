@@ -489,8 +489,13 @@ def sni_rank(item: dict[str, Any]) -> int:
     return 2
 
 
-def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
-    """443 → 80 → запасные порты, внутри — SNI, потом Reality, потом задержка.
+def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int, float]:
+    """Зарубежный адрес → 443 → 80 → запасные порты, внутри — SNI, потом
+    Reality, потом задержка.
+
+    Локация идёт первой: белый список на зарубежном сервере — это и обход
+    блокировок, и зарубежный выход, поэтому он выше равного по качеству
+    российского адреса.
 
     SNI идёт раньше Reality намеренно: на мобильном ТСПУ режет Reality с
     зарубежным SNI в первую очередь, а обычный VLESS/WS на 443 с SNI из
@@ -500,6 +505,7 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
     item = entry["parsed"]
     port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
     return (
+        1 if looks_russian(item) else 0,
         port,
         sni_rank(item),
         0 if is_reality(item) else 1,
@@ -507,7 +513,7 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int, float]:
     )
 
 
-def candidate_key(item: dict[str, Any]) -> tuple[int, int, int]:
+def candidate_key(item: dict[str, Any]) -> tuple[int, int, int, int]:
     """Порядок проверки кандидатов: 443, SNI из белого списка, не Reality.
 
     Бюджет проверок ограничен, а раньше он тратился в порядке источников:
@@ -516,7 +522,9 @@ def candidate_key(item: dict[str, Any]) -> tuple[int, int, int]:
     ротация внутри групп одинакового качества сохраняется.
     """
     port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
-    return (port, sni_rank(item), 0 if is_reality(item) else 1)
+    # Локация — последней: качество обхода важнее географии, но при равном
+    # качестве первыми проверяются зарубежные адреса (и неопознанные).
+    return (port, sni_rank(item), 0 if is_reality(item) else 1, 1 if looks_russian(item) else 0)
 
 
 def candidates_url(alive_url: str) -> str:
@@ -1484,6 +1492,19 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Иконки стран — до публикации: в Happ у каждой записи должна быть страна.
     if not args.no_flags:
         await decorate_flags([entry["parsed"] for entry in white_alive + regular_alive])
+
+    # Порядок белых списков в подписке: сначала зарубежные адреса — обход
+    # блокировок по SNI работает, а выход зарубежный, ради чего VPN и берут.
+    # Белые на российских адресах остаются (если зарубежных не наберётся,
+    # лучше так, чем пусто), но в конце списка. Сортировка стабильная, поэтому
+    # внутри каждой части сохраняется прежний порядок по порту/SNI/задержке.
+    foreign_white = [entry for entry in white_alive if not looks_russian(entry["parsed"])]
+    russian_white = [entry for entry in white_alive if looks_russian(entry["parsed"])]
+    white_alive = foreign_white + russian_white
+    print(
+        f"белые по локации: зарубежных {len(foreign_white)}, "
+        f"российских {len(russian_white)} (российские — в запасе, в конце)"
+    )
 
     await checker.close()
 
