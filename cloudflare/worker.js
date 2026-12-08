@@ -142,6 +142,7 @@ const RATE_PER_MIN = {
   "/candidates": 20,
   "/tg": 60,
   "/cron/check": 6,
+  "/ping": 12,
 };
 const rateHits = new Map();
 
@@ -244,6 +245,21 @@ const HEARTBEAT_STALE_MS = 2 * HEARTBEAT_INTERVAL_MIN * 60 * 1000;
 const ALERT_EVERY_MS = 3 * 60 * 60 * 1000;
 
 let lastDispatchAttempt = 0;
+
+// Монитор без Cron Trigger: Cloudflare не даёт включить расписание этого
+// воркера, а GitHub schedule массово теряет запуски. Поэтому сторож живёт на
+// обычном трафике сайта — в приложении и при каждом обновлении подписки в
+// Happ. Не чаще раза в 10 минут, в фоне: ответ страницы не задерживается.
+const INLINE_MONITOR_EVERY_MS = 10 * 60 * 1000;
+let lastInlineMonitor = 0;
+
+function scheduleMonitor(env, ctx) {
+  if (!env || !env.DB || !ctx || !ctx.waitUntil) return;
+  const now = Date.now();
+  if (now - lastInlineMonitor < INLINE_MONITOR_EVERY_MS) return;
+  lastInlineMonitor = now;
+  ctx.waitUntil(monitor(env, false).catch(() => {}));
+}
 
 /** Запускает проверку в GitHub Actions. force — без суточной/часовой паузы. */
 async function dispatchCheck(env, force) {
@@ -2324,6 +2340,12 @@ export default {
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: BASE_HEADERS });
 
+    // Каждое открытие сайта и каждое обновление подписки — бесплатный «тик»
+    // сторожа. /ping и /monitor проверяют сами, их не дублируем.
+    if ((request.method === "GET" || request.method === "HEAD") && path !== "/ping" && path !== "/monitor") {
+      scheduleMonitor(env, ctx);
+    }
+
     const perMinute = RATE_PER_MIN[path];
     if (perMinute && !allowRequest(path + "|" + clientIp(request), perMinute, 60000)) {
       return new Response(JSON.stringify({ error: "too many requests" }), {
@@ -2407,6 +2429,14 @@ export default {
       if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
       const result = await monitor(env, url.searchParams.get("dry") === "1");
       return json(result, result.ok ? 200 : 503);
+    }
+
+    // Публичный «тик» для внешнего планировщика: ни токена, ни данных.
+    // Достаточно, чтобы cron-job.org или UptimeRobot открывали URL раз в
+    // 5–15 минут. Сам алерт в Telegram всё равно не чаще раза в 3 часа.
+    if (path === "/ping") {
+      const result = await monitor(env, false);
+      return json({ ok: true, alerted: Boolean(result && result.alerted) }, 200);
     }
 
     if (path === "/api/subscription") {
@@ -2609,7 +2639,9 @@ export default {
     return new Response("not found", { status: 404, headers: { "Content-Type": "text/plain", ...BASE_HEADERS } });
   },
 
-  // Cloudflare Cron Trigger (если включён) или ручной вызов: deadman's switch.
+  // Cloudflare Cron Trigger (если однажды включат) или ручной вызов:
+  // deadman's switch. Сейчас расписание недоступно, сторожа двигают
+  // обычный трафик сайта и внешний планировщик на /ping.
   async scheduled(event, env, ctx) {
     const task = monitor(env, false);
     if (ctx && ctx.waitUntil) ctx.waitUntil(task);
