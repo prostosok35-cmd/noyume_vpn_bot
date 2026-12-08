@@ -22,9 +22,9 @@
 #
 # Запуск:
 #   bash scripts/termux_check.sh  # один прогон (обычно 5–15 минут, потолок 30)
-# Токен скрипт берёт из secrets/alive-token.txt (копия секрета сайта) или из
-# ~/.noyume_alive_token; export ALIVE_TOKEN=... нужен только чтобы подставить
-# другой токен.
+# Токен скрипт берёт из ~/.noyume_alive_token — личный файл на телефоне
+# (в репозитории токена нет: он публичный). export ALIVE_TOKEN=... нужен
+# только чтобы подставить другой токен.
 #   bash scripts/termux_check.sh --loop   # обновлять каждые 30 минут
 #   bash scripts/termux_check.sh --publish # дослать отложенный список (сеть пропадала)
 #   bash scripts/termux_check.sh --check   # 20 секунд: сайт, токен и кандидаты
@@ -150,28 +150,25 @@ if [ "${1:-}" = "--update" ]; then
   exit 1
 fi
 
-# Источники токена по порядку: export ALIVE_TOKEN=... (подставить другой
-# токен), затем secrets/alive-token.txt — локальная копия секрета сайта
-# (Sites → Secrets → ALIVE_TOKEN; файл лежит в репозитории, телефон получает
-# его через --update), затем ~/.noyume_alive_token — личный файл на телефоне,
-# в репозиторий не попадающий.
+# Источник токена: export ALIVE_TOKEN=... (подставить на один запуск) или
+# ~/.noyume_alive_token — личный файл на телефоне, в репозиторий не попадает
+# (репозиторий публичный, токена в нём нет).
 if [ -z "${ALIVE_TOKEN:-}" ]; then
-  for token_file in "$REPO_DIR/secrets/alive-token.txt" "$HOME/.noyume_alive_token"; do
-    [ -f "$token_file" ] || continue
+  token_file="$HOME/.noyume_alive_token"
+  if [ -f "$token_file" ]; then
     ALIVE_TOKEN=$(head -n 1 "$token_file" 2>/dev/null | tr -d '[:space:]' || true)
     if [ -n "$ALIVE_TOKEN" ]; then
       export ALIVE_TOKEN
       echo "ALIVE_TOKEN взят из $token_file"
-      break
     fi
-  done
+  fi
 fi
 
 if [ -z "${ALIVE_TOKEN:-}" ]; then
   echo "Не задан ALIVE_TOKEN. Варианты:"
-  echo "  1) положить токен одной строкой в secrets/alive-token.txt репозитория;"
-  echo "  2) или в ~/.noyume_alive_token на телефоне — файл не из репозитория;"
-  echo "  3) или экспортировать: export ALIVE_TOKEN=ваш_токен (без угловых скобок)."
+  echo "  1) сохранить токен на телефоне один раз:"
+  echo "     printf '%s\\n' 'ваш_токен' > ~/.noyume_alive_token && chmod 600 ~/.noyume_alive_token"
+  echo "  2) или экспортировать: export ALIVE_TOKEN=ваш_токен (без угловых скобок)."
   exit 1
 fi
 

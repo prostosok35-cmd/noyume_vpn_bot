@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 5
     env:
       ALIVE_URL: https://noyume-vpn-90fo5n.freebuff.site/alive
+      # Только секрет репозитория: в файлах токена нет (репозиторий публичный).
       ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -39,12 +40,9 @@ jobs:
         run: |
           set -euo pipefail
           base="${ALIVE_URL%/alive}"
-          if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
-            ALIVE_TOKEN="$(head -n1 secrets/alive-token.txt | tr -d '[:space:]')"
-            export ALIVE_TOKEN
-          fi
           if [ -z "${ALIVE_TOKEN:-}" ]; then
             echo "ALIVE_TOKEN не задан — монитор не может проверить сайт"
+            echo "Добавьте секрет Actions → ALIVE_TOKEN (тот же, что в Sites → Secrets)"
             exit 1
           fi
           # 503 от /monitor означает «Actions замолчал»; curl -f уронит job,

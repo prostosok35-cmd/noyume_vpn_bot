@@ -1464,7 +1464,7 @@ async def diag_site(url: str, token: str) -> int:
                     print(
                         "токен не совпадает с ALIVE_TOKEN сайта. Одно и то же значение "
                         "должно быть в трёх местах: Sites → Secrets, GitHub Actions → "
-                        "Secrets и secrets/alive-token.txt (телефон берёт его при --update)."
+                        "Secrets и ~/.noyume_alive_token на телефоне."
                     )
                 return 1
             # Кандидаты — вторая половина той же связи: без них проверять нечего,

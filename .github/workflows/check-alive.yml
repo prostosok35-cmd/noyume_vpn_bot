@@ -9,9 +9,10 @@ name: Живые конфиги
 # собираются здесь, а телефон только проверяет белые через свою сеть.
 #
 # Один запуск ≈ 6–9 минут (белые списки проверяются дольше обычных),
-# 12 запусков в день ≈ 1500–2000 минут в месяц — впритык к бесплатным
-# 2000 минутам приватного репозитория. Если минуты начнут кончаться,
-# поставьте cron реже (`17 */3 * * *`) или уменьшите --max-checks-white.
+# 12 запусков в день ≈ 1500–2000 минут в месяц. Репозиторий публичный,
+# поэтому минуты стандартных раннеров не тратятся из квоты. Если GitHub
+# начнёт их считать, поставьте cron реже (`17 */3 * * *`) или уменьшите
+# --max-checks-white.
 #
 # Минута не 0: GitHub на :00 запускает тысячи чужих workflow и часто просто
 # выбрасывает запуск из очереди — именно поэтому «каждый час» не срабатывал.
@@ -45,12 +46,9 @@ jobs:
     env:
       ALIVE_URL: https://noyume-vpn-90fo5n.freebuff.site/alive
       # Тот же токен, что ALIVE_TOKEN у воркера (Sites → Secrets →
-      # ALIVE_TOKEN). Если секрет репозитория (Settings → Secrets and
-      # variables → Actions → ALIVE_TOKEN) создан — он в приоритете;
-      # если нет, шаг «Проверить и опубликовать» читает токен из
-      # secrets/alive-token.txt — копия секрета сайта, которая лежит
-      # в репозитории и приезжает вместе с checkout. Благодаря этому
-      # прогон не падает из-за незаполненного секрета репозитория.
+      # ALIVE_TOKEN). Лежит только в секрете репозитория:
+      # Settings → Secrets and variables → Actions → ALIVE_TOKEN.
+      # В файлах репозитория токена нет — репозиторий публичный.
       ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN }}
       SINGBOX_BIN: ${{ github.workspace }}/.singbox/sing-box
     steps:
@@ -87,12 +85,12 @@ jobs:
         run: |
           # Кэш actions/cache может восстановить файл без бита выполнения.
           chmod +x "$SINGBOX_BIN"
-          # Секрет репозитория в приоритете; нет — берём токен из файла
-          # в репозитории, чтобы публикация работала без ручных шагов.
-          if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
-            ALIVE_TOKEN="$(head -n1 secrets/alive-token.txt | tr -d '[:space:]')"
-            export ALIVE_TOKEN
-            echo "ALIVE_TOKEN взят из secrets/alive-token.txt"
+          # Токен только из секрета репозитория: в файлах его нет
+          # (репозиторий публичный). Без секрета прогон падает сразу
+          # и понятно, а не публикует вслепую.
+          if [ -z "${ALIVE_TOKEN:-}" ]; then
+            echo "ALIVE_TOKEN не задан — добавьте секрет Actions → ALIVE_TOKEN"
+            exit 1
           fi
           python scripts/check_alive.py \
             --limit-white 120 \
@@ -107,10 +105,6 @@ jobs:
         run: |
           set -euo pipefail
           base="${ALIVE_URL%/alive}"
-          if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
-            ALIVE_TOKEN="$(head -n1 secrets/alive-token.txt | tr -d '[:space:]')"
-            export ALIVE_TOKEN
-          fi
           if [ -z "${ALIVE_TOKEN:-}" ]; then
             echo "ALIVE_TOKEN не задан — heartbeat не отправлен"
             exit 1
