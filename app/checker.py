@@ -29,7 +29,19 @@ CHECK_URLS = (
 # Страна выхода — через уже поднятый туннель, обычным HTTP-запросом к geo-API.
 # По ней видно, куда VPN реально выпускает: у белых списков вход российский,
 # а выход бывает в Нидерландах или Германии, и имя «🇷🇺» тут вводит в заблуждение.
-EGRESS_URL = "http://ip-api.com/json/?fields=countryCode,country,query"
+#
+# Несколько независимых сервисов: если основной не ответил (заблокирован,
+# 429, таймаут), спрашиваем запасные. Все только по HTTP: на Android sing-box
+# не резолвит имена, поэтому адрес подставляется IP-литералом, а с HTTPS по IP
+# не сойдётся сертификат.
+EGRESS_SOURCES = (
+    ("http://ip-api.com/json/?fields=countryCode,country,query", "json", "countryCode"),
+    # cp.cloudflare.com уже используется для проверки конфигов, поэтому многие
+    # белые списки пропускают его, даже когда ip-api закрыт. В ответе trace
+    # есть строка `loc=FI` — страна, в которой Cloudflare видит выход.
+    ("http://cp.cloudflare.com/cdn-cgi/trace", "trace", "loc"),
+    ("http://ipwho.is/?fields=success,country,country_code", "json", "country_code"),
+)
 
 
 def _ipv4(host: str, port: int | None = None) -> str:
@@ -78,6 +90,24 @@ def _url_with_ip(url: str) -> tuple[str, str]:
     if ip and ip != host:
         return url.replace(host, ip, 1), host
     return url, ""
+
+
+def _trace_fields(text: str) -> dict[str, str]:
+    """Поля Cloudflare trace (`loc=FI`) в обычный словарь."""
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        name, sep, value = line.partition("=")
+        if sep:
+            fields[name.strip()] = value.strip()
+    return fields
+
+
+def _egress_code(data: Any, key: str) -> str:
+    """Код страны из ответа geo-API; пусто, если сервис вернул ошибку."""
+    if not isinstance(data, dict) or data.get("success") is False:
+        return ""
+    code = str(data.get(key) or "").strip().upper()
+    return code if len(code) == 2 and code.isalpha() else ""
 
 
 def check_targets() -> tuple[tuple[str, str], ...]:
@@ -287,11 +317,15 @@ class Checker:
                 _ = started
             return ok, latency, error
 
-    async def egress_country(self, outbound: dict[str, Any], timeout: float = 8.0) -> str:
+    async def egress_country(self, outbound: dict[str, Any], timeout: float = 12.0) -> str:
         """Страна выхода конфига ("NL"), иначе пустая строка.
 
         Отдельный запуск sing-box, а не ещё один запрос внутри check(): выход
         определяется только у выживших конфигов и не удлиняет проверку мёртвых.
+
+        Провайдеров опрашиваем по очереди в одном туннеле: если первый
+        заблокирован или ответил ошибкой, второй получает свой шанс без
+        повторного запуска sing-box. Таймаут — общий бюджет на все попытки.
         """
         if not self.available:
             return ""
@@ -313,22 +347,42 @@ class Checker:
         code = ""
         try:
             if await self._wait_port(port, proc, timeout=5.0):
-                try:
-                    async with aiohttp.ClientSession(
-                        timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False
-                    ) as session:
-                        egress_url, egress_host = _url_with_ip(EGRESS_URL)
-                        async with session.get(
-                            egress_url,
-                            proxy=f"http://127.0.0.1:{port}",
-                            headers={"Host": egress_host} if egress_host else None,
-                        ) as response:
-                            if response.status == 200:
-                                data = await response.json(content_type=None)
-                                if isinstance(data, dict):
-                                    code = str(data.get("countryCode") or "").upper()
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                    code = ""
+                deadline = time.monotonic() + timeout
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False
+                ) as session:
+                    for url, kind, key in EGRESS_SOURCES:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 1.0:
+                            break
+                        egress_url, egress_host = _url_with_ip(url)
+                        headers = {"User-Agent": "Mozilla/5.0 (noyume-vpn)"}
+                        if egress_host:
+                            headers["Host"] = egress_host
+                        try:
+                            async with session.get(
+                                egress_url,
+                                proxy=f"http://127.0.0.1:{port}",
+                                headers=headers,
+                                allow_redirects=False,
+                                timeout=aiohttp.ClientTimeout(
+                                    total=min(6.0, remaining),
+                                    connect=min(4.0, remaining),
+                                ),
+                            ) as response:
+                                if response.status != 200:
+                                    continue
+                                if kind == "trace":
+                                    data = _trace_fields(
+                                        await response.text(errors="replace")
+                                    )
+                                else:
+                                    data = await response.json(content_type=None)
+                        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                            continue
+                        code = _egress_code(data, key)
+                        if code:
+                            break
         finally:
             try:
                 proc.terminate()

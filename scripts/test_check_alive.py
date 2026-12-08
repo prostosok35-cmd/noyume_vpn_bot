@@ -2,7 +2,9 @@ import unittest
 
 import os
 import tempfile
+import urllib.parse
 
+from app.checker import EGRESS_SOURCES, _egress_code, _trace_fields
 from scripts.check_alive import _log_reason, exit_label, is_mobile, node_connected
 
 
@@ -47,6 +49,36 @@ class ExitLabelTests(unittest.TestCase):
     def test_does_not_duplicate_prefix(self):
         once = exit_label("DE", "Германия")
         self.assertEqual(exit_label("DE", once), once)
+
+
+class EgressCountryTests(unittest.TestCase):
+    """Страна выхода: основной geo-API и запасные, если первый не ответил."""
+
+    def test_ip_api_payload(self):
+        self.assertEqual(_egress_code({"countryCode": "nl"}, "countryCode"), "NL")
+
+    def test_ipwho_payload(self):
+        self.assertEqual(
+            _egress_code({"success": True, "country_code": "de"}, "country_code"),
+            "DE",
+        )
+
+    def test_cloudflare_trace_payload(self):
+        data = _trace_fields("fl=1\nip=1.2.3.4\nloc=fi\ntls=off\n")
+        self.assertEqual(_egress_code(data, "loc"), "FI")
+
+    def test_failed_or_malformed_payload_is_empty(self):
+        self.assertEqual(
+            _egress_code({"success": False, "country_code": "US"}, "country_code"),
+            "",
+        )
+        self.assertEqual(_egress_code({"status": "fail"}, "countryCode"), "")
+        self.assertEqual(_egress_code(None, "countryCode"), "")
+
+    def test_sources_are_independent_and_plain_http(self):
+        hosts = {urllib.parse.urlsplit(url).hostname for url, _, _ in EGRESS_SOURCES}
+        self.assertGreaterEqual(len(hosts), 3)
+        self.assertTrue(all(url.startswith("http://") for url, _, _ in EGRESS_SOURCES))
 
 
 class ResolvedServerTests(unittest.TestCase):
