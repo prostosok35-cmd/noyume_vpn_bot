@@ -1693,7 +1693,11 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
 
 
 async def direct_gate(
-    items: list[dict[str, Any]], concurrency: int = 8, timeout: float = 5.0
+    items: list[dict[str, Any]],
+    concurrency: int = 8,
+    timeout: float = 5.0,
+    retry: int = 0,
+    retry_timeout: float = 4.0,
 ) -> list[dict[str, Any]] | None:
     """Какие адреса пула сеть реально пропускает: None — нет прямого выхода.
 
@@ -1730,6 +1734,22 @@ async def direct_gate(
     # из 121, а --why-host на тот же адрес через минуту — открыт). Пул короткий,
     # лишние секунды тут не важны; у кандидатов свои настройки из обёртки.
     reachable = await prefilter(items, concurrency, timeout, "пул: прямой путь")
+    # Ложные отказы: 185.178.208.167 в пачке из 121 не открылся, а одиночный
+    # --why-host на тот же адрес — открыт за 134 мс. Поэтому отвергнутые
+    # перепроверяем маленькой пачкой, а не выбрасываем: один такой адрес —
+    # единственный рабочий узел в пуле.
+    if retry and 0 <= len(reachable) < len(items):
+        found = {id(item) for item in reachable}
+        missed = [item for item in items if id(item) not in found]
+        print(
+            f"перепроверяю {len(missed)} отвергнутых по {retry} соединения:"
+            " одиночный адрес сеть пускает там, где пачка отказывает",
+            flush=True,
+        )
+        again = await prefilter(missed, retry, retry_timeout, "пул: повтор")
+        if again:
+            order = {id(item): index for index, item in enumerate(items)}
+            reachable = sorted(reachable + again, key=lambda item: order[id(item)])
     if not reachable:
         print(
             "из пула ни один адрес не открывается — оператор пропускает только\n"
@@ -2056,6 +2076,8 @@ async def _run_inner(args: argparse.Namespace) -> int:
             pool_items,
             min(args.prefilter_concurrency, args.pool_prefilter_concurrency),
             args.prefilter_timeout,
+            retry=args.prefilter_retry,
+            retry_timeout=args.prefilter_retry_timeout,
         )
         if reachable_pool is None:
             return 3
@@ -2306,6 +2328,10 @@ def main() -> int:
     # Отдельный, меньший параллелизм для пула: он короткий, а мобильная сеть
     # при десятках одновременных SYN режет живые адреса.
     parser.add_argument("--pool-prefilter-concurrency", type=int, default=8)
+    # Перепроверка отвергнутых адресов пула маленькой пачкой: при блокировках
+    # пачка даёт ложные отказы (адрес открыт поодиночке и закрыт в списке).
+    parser.add_argument("--prefilter-retry", type=int, default=0)
+    parser.add_argument("--prefilter-retry-timeout", type=float, default=4.0)
     # Повторные попытки для новых кандидатов (не для пула): с мобильной сети
     # первый запрос часто упирается в таймаут, а со второго проходит. По
     # умолчанию 0 — на сервере в этом нет нужды, телефон включает 1.
