@@ -14,6 +14,7 @@ import shutil
 import socket
 import tempfile
 import time
+import urllib.parse
 from typing import Any
 
 import aiohttp
@@ -29,6 +30,59 @@ CHECK_URLS = (
 # По ней видно, куда VPN реально выпускает: у белых списков вход российский,
 # а выход бывает в Нидерландах или Германии, и имя «🇷🇺» тут вводит в заблуждение.
 EGRESS_URL = "http://ip-api.com/json/?fields=countryCode,country,query"
+
+
+def _ipv4(host: str, port: int | None = None) -> str:
+    """IPv4-адрес имени, иначе "".
+
+    Резолвим здесь, а не в sing-box: на Android у него нет рабочего
+    /etc/resolv.conf, и любой домен в его конфиге превращается в
+    «lookup …: read response» — проверка получает 502 на живом узле.
+    Python (Bionic) резолвит нормально. Если разрешить не вышло — отдаём
+    имя как есть: на десктопе sing-box справится сам.
+    """
+    host = str(host or "").strip()
+    if not host:
+        return ""
+    try:
+        socket.inet_aton(host)
+        return host
+    except OSError:
+        pass
+    try:
+        infos = socket.getaddrinfo(
+            host, port, family=socket.AF_INET, type=socket.SOCK_STREAM
+        )
+    except OSError:
+        return ""
+    return infos[0][4][0] if infos else ""
+
+
+def _with_resolved_server(outbound: dict[str, Any]) -> dict[str, Any]:
+    """Адрес узла — IP-литералом: так sing-box на телефоне не ходит в DNS."""
+    server = str(outbound.get("server") or "")
+    ip = _ipv4(server)
+    if not ip or ip == server:
+        return outbound
+    out = dict(outbound)
+    out["server"] = ip
+    return out
+
+
+def _url_with_ip(url: str) -> tuple[str, str]:
+    """(тот же URL, но с IP вместо имени, исходный Host)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ip = _ipv4(host, port)
+    if ip and ip != host:
+        return url.replace(host, ip, 1), host
+    return url, ""
+
+
+def check_targets() -> tuple[tuple[str, str], ...]:
+    """Проверочные адреса с IP вместо имён: sing-box не должен резолвить их сам."""
+    return tuple(_url_with_ip(url) for url in CHECK_URLS)
 
 # Варианты TLS для сети, которая режет рукопожатие: uTLS-отпечаток браузера
 # и/или фрагментация ClientHello. Пустая строка — как задано в конфиге.
@@ -133,7 +187,7 @@ def _singbox_outbound(outbound: dict[str, Any]) -> dict[str, Any]:
 def build_config(
     outbound: dict[str, Any], port: int, log_level: str = "error", variant: str = ""
 ) -> dict[str, Any]:
-    outbound = _singbox_outbound(apply_variant(outbound, variant))
+    outbound = _with_resolved_server(_singbox_outbound(apply_variant(outbound, variant)))
     return {
         "log": {"level": log_level, "timestamp": True},
         "inbounds": [
@@ -156,6 +210,9 @@ class Checker:
         self.binary = binary
         self.timeout = timeout
         self.variant = variant
+        # IP вместо имён проверочных сайтов: иначе sing-box на телефоне
+        # не сможет их резолвить и даст таймаут на живом узле.
+        self.targets = check_targets()
         self._sem = asyncio.Semaphore(concurrency)
         self._session: aiohttp.ClientSession | None = None
         self.available = shutil.which(binary) is not None
@@ -243,7 +300,7 @@ class Checker:
         config_path = os.path.join(tmpdir, "config.json")
         log_path = os.path.join(tmpdir, "singbox.log")
         with open(config_path, "w", encoding="utf-8") as handle:
-            json.dump(build_config(outbound, port), handle)
+            json.dump(build_config(outbound, port, variant=self.variant), handle)
         with open(log_path, "wb") as log_file:
             proc = await asyncio.create_subprocess_exec(
                 self.binary,
@@ -260,8 +317,11 @@ class Checker:
                     async with aiohttp.ClientSession(
                         timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False
                     ) as session:
+                        egress_url, egress_host = _url_with_ip(EGRESS_URL)
                         async with session.get(
-                            EGRESS_URL, proxy=f"http://127.0.0.1:{port}"
+                            egress_url,
+                            proxy=f"http://127.0.0.1:{port}",
+                            headers={"Host": egress_host} if egress_host else None,
                         ) as response:
                             if response.status == 200:
                                 data = await response.json(content_type=None)
@@ -300,7 +360,7 @@ class Checker:
         proxy = f"http://127.0.0.1:{port}"
         last_error = "нет ответа"
         deadline = time.monotonic() + self.timeout
-        for url in CHECK_URLS:
+        for url, host in self.targets:
             remaining = deadline - time.monotonic()
             if remaining <= 0.2:
                 last_error = "таймаут"
@@ -311,6 +371,7 @@ class Checker:
                     url,
                     proxy=proxy,
                     allow_redirects=False,
+                    headers={"Host": host} if host else None,
                     timeout=aiohttp.ClientTimeout(total=remaining),
                 ) as response:
                     await response.read()

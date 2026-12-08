@@ -37,7 +37,13 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.checker import CHECK_URLS, TLS_VARIANTS, Checker, build_config  # noqa: E402
+from app.checker import (  # noqa: E402
+    CHECK_URLS,
+    TLS_VARIANTS,
+    Checker,
+    build_config,
+    check_targets,
+)
 from app.parser import iter_config_uris, parse_uri  # noqa: E402
 
 # Те же источники, что в cloudflare/worker.js: список подписки потом собирает воркер.
@@ -1447,11 +1453,13 @@ async def _why_singbox(
     status = "запрос не ушёл"
     try:
         timeout = aiohttp.ClientTimeout(total=14)
+        target, target_host = check_targets()[0]
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
-                CHECK_URLS[0],
+                target,
                 proxy=f"http://127.0.0.1:{port}",
                 allow_redirects=False,
+                headers={"Host": target_host} if target_host else None,
             ) as response:
                 await response.read()
                 status = f"HTTP {response.status}"
@@ -1463,8 +1471,11 @@ async def _why_singbox(
     await asyncio.sleep(0.4)
     reason = _log_reason(os.path.join(tmpdir, "singbox.log"))
     await _stop_singbox(proc, tmpdir)
-    text = f"{status} · {reason}" if reason else status
-    return status.startswith("HTTP 2"), text
+    # Причина нужна только у отказа: на успехе в хвосте лога — шум остановки
+    # («use of closed network connection»), и он пугает вместо «всё прошло».
+    ok = status.startswith("HTTP 2")
+    text = f"{status} · {reason}" if reason and not ok else status
+    return ok, text
 
 
 # Адреса, которые обязаны открываться с любой российской SIM. Без них вывод

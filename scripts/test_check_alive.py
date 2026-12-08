@@ -49,6 +49,29 @@ class ExitLabelTests(unittest.TestCase):
         self.assertEqual(exit_label("DE", once), once)
 
 
+class ResolvedServerTests(unittest.TestCase):
+    """sing-box на Android не резолвит имена — адрес узла отдаём IP-литералом."""
+
+    def test_hostname_replaced_with_ip(self):
+        from app import checker as module
+
+        original = module._ipv4
+        module._ipv4 = lambda host, port=None: "9.9.9.9"
+        try:
+            item = module._with_resolved_server(
+                {"type": "vless", "server": "api.example.com"}
+            )
+        finally:
+            module._ipv4 = original
+        self.assertEqual(item["server"], "9.9.9.9")
+
+    def test_ip_address_left_untouched(self):
+        from app import checker as module
+
+        item = module._with_resolved_server({"type": "vless", "server": "1.2.3.4"})
+        self.assertEqual(item["server"], "1.2.3.4")
+
+
 class LogReasonTests(unittest.TestCase):
     """Диагностика должна показывать причину, а не только «HTTP 502»."""
 
