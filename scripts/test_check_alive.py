@@ -1,6 +1,9 @@
 import unittest
 
-from scripts.check_alive import exit_label, is_mobile, node_connected
+import os
+import tempfile
+
+from scripts.check_alive import _log_reason, exit_label, is_mobile, node_connected
 
 
 class MobileProtocolFilterTests(unittest.TestCase):
@@ -44,6 +47,35 @@ class ExitLabelTests(unittest.TestCase):
     def test_does_not_duplicate_prefix(self):
         once = exit_label("DE", "Германия")
         self.assertEqual(exit_label("DE", once), once)
+
+
+class LogReasonTests(unittest.TestCase):
+    """Диагностика должна показывать причину, а не только «HTTP 502»."""
+
+    def _reason(self, text: str) -> str:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", delete=False, suffix=".log"
+        ) as handle:
+            handle.write(text)
+            path = handle.name
+        try:
+            return _log_reason(path)
+        finally:
+            os.unlink(path)
+
+    def test_prefers_error_line(self):
+        reason = self._reason(
+            "INFO start service\n"
+            "2026-12-08 04:20:00 ERROR [123] outbound/vless: dial failed: i/o timeout\n"
+        )
+        self.assertIn("i/o timeout", reason)
+
+    def test_falls_back_to_tail_without_error_word(self):
+        reason = self._reason(
+            "INFO sing-box started\n"
+            "INFO [55] connection: dial tcp 1.2.3.4:443: connect: connection reset\n"
+        )
+        self.assertIn("connection reset", reason)
 
 
 if __name__ == "__main__":

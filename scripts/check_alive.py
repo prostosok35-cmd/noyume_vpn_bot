@@ -1416,16 +1416,24 @@ async def _tls_probe(host: str, port: int, sni: str, timeout: float) -> tuple[bo
 
 
 def _log_reason(path: str) -> str:
-    """Содержательная строка лога sing-box: настоящая причина, а не «502»."""
+    """Настоящая причина из лога sing-box: ERROR/WARN, иначе хвост лога.
+
+    В sing-box 1.13 отказ dial может идти без слова ERROR, и тогда диагностика
+    печатала только «HTTP 502» — без причины. Теперь читается и хвост: лучше
+    показать две последние строки, чем ничего.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    for line in reversed(text.splitlines()):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
         # Именно ERROR/WARN как слово: в «NOERROR» из DNS-лога их нет.
         if re.search(r"\b(ERROR|WARN)\b", line):
             return line.split("] ", 1)[-1][:200]
-    return ""
+    meaningful = [line for line in lines if not line.lower().startswith("sing-box")]
+    tail = meaningful[-2:]
+    return " | ".join(line.split("] ", 1)[-1][:150] for line in tail)[:300]
 
 
 async def _why_singbox(
