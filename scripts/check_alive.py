@@ -1654,6 +1654,10 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
         print("      с другой сети (Wi-Fi, зарубежный сервер) — это блокировка по SNI,")
         print("      и нужны свежие SNI из белого списка оператора. Если не работают")
         print("      нигде — конфиги мёртвы, и дело не в сети.")
+    elif tcp_ok_n < checked:
+        print(f"итог: по TCP открылось {tcp_ok_n} из {checked} — сеть пускает не все адреса.")
+        print("      Если среди закрытых есть адрес из работающего профиля, проверьте его")
+        print("      отдельно: --why-host host:port sni — клиент мог ходить не напрямую.")
     elif tls_n and tls_ok_n == tls_n:
         print("итог: TCP и TLS проходят — дело в самом протоколе или конфиге,")
         print("      причина в строке sing-box выше.")
@@ -1731,12 +1735,19 @@ async def run(args: argparse.Namespace) -> int:
         await close_tunnel()
 
 
-async def diag_host(spec: str, sni: str) -> int:
-    """Один адрес без конфига: режет ли сеть TCP или TLS по SNI.
+async def diag_host(
+    spec: str, sni: str, singbox: str = "", url: str = "", token: str = ""
+) -> int:
+    """Один адрес без конфига: режет ли сеть TCP, TLS по SNI или сам протокол.
 
     Нужно, когда узел нельзя выгрузить ссылкой (например, подписка в Happ не
     даёт экспорта): из профиля видно адрес, порт и SNI — этого хватает, чтобы
     понять, пропускает ли оператор этот узел.
+
+    Если в пуле бота есть конфиг на тот же адрес — он прогоняется целиком
+    через sing-box. Это отвечает на главный вопрос «в Happ работает, а бот
+    не видит»: сеть пускает адрес и SNI, а падает уже сам конфиг — или всё
+    наоборот.
     """
     host, _, port_text = spec.strip().partition(":")
     host = host.strip()
@@ -1781,6 +1792,35 @@ async def diag_host(spec: str, sni: str) -> int:
             "итог: TCP открыт, а TLS обрывается — сеть режет по SNI.\n"
             "      Нужен SNI из белого списка оператора; адрес тут ни при чём."
         )
+
+    # Конфиг на этот же адрес из пула — прогнать полностью, а не только TCP/TLS.
+    binary = singbox or shutil.which("sing-box") or ""
+    matches: list[dict[str, Any]] = []
+    if binary and url and token:
+        try:
+            white, _regular, _pool_ok = await fetch_pool(url, token)
+        except Exception:  # noqa: BLE001 — пул нужен только для диагностики
+            white = []
+        for uri in white:
+            item = parse_uri(uri)
+            if not item:
+                continue
+            if str(item["host"]).lower() == host.lower() and int(item["port"]) == port:
+                matches.append(item)
+    if binary and url and token and not matches:
+        print("конфига с таким адресом в пуле нет — в Happ он мог прийти из другой подписки")
+    for item in matches[:2]:
+        transport = (item["outbound"].get("transport") or {}).get("type") or "tcp"
+        tls = item["outbound"].get("tls") or {}
+        kind = "Reality" if tls.get("reality") else ("TLS" if tls else "без TLS")
+        print(
+            f"конфиг из пула: {item['scheme']} · {transport} · {kind}"
+            f" · SNI {tls.get('server_name') or '—'}"
+        )
+        worked, text = await _why_singbox(binary, item["outbound"])
+        print(f"   sing-box по конфигу из пула: {text}")
+        if worked:
+            print("   → конфиг полностью проходит: сеть его пускает")
     return 0
 
 
@@ -1806,7 +1846,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
 
     # Один адрес без конфига: когда узел нельзя выгрузить ссылкой.
     if args.why_host:
-        return await diag_host(args.why_host, args.why_sni)
+        return await diag_host(args.why_host, args.why_sni, args.singbox, url, token)
 
     # Разбор белых конфигов: на каком шаге их режет сеть оператора.
     if args.why or args.why_uri:
