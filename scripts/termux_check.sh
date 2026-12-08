@@ -295,6 +295,7 @@ run_once() {
     --prefilter-timeout 8 \
     --prefilter-retry 4 \
     --prefilter-retry-timeout 4 \
+    --pool-prefilter off \
     --tls-variant "${TLS_VARIANT:-}" \
     --max-checks-white 300 \
     --limit-white 150 \

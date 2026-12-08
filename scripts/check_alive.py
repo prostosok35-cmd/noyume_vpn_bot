@@ -2072,16 +2072,29 @@ async def _run_inner(args: argparse.Namespace) -> int:
             for item in pool_items + pool_regular_items
         }
         # Прежде чем тратить бюджет: до каких адресов пула есть прямой путь.
-        reachable_pool = await direct_gate(
-            pool_items,
-            min(args.prefilter_concurrency, args.pool_prefilter_concurrency),
-            args.prefilter_timeout,
-            retry=args.prefilter_retry,
-            retry_timeout=args.prefilter_retry_timeout,
-        )
-        if reachable_pool is None:
-            return 3
-        pool_items = reachable_pool
+        if args.pool_prefilter == "off":
+            # На мобильной сети TCP-фильтр пула даёт ложные отказы: одиночный
+            # адрес открыт, а в пачке из 121 — нет, и живой конфиг теряется
+            # (повтор в том же прогоне не помогает — сеть «остывает» после
+            # пачки). Пул короткий, поэтому проверяем его целиком настоящим
+            # sing-box: это дороже, но честнее.
+            if await direct_gate([]) is None:
+                return 3
+            print(
+                f"пул: TCP-фильтр отключён — проверяю все {len(pool_items)} конфигов",
+                flush=True,
+            )
+        else:
+            reachable_pool = await direct_gate(
+                pool_items,
+                min(args.prefilter_concurrency, args.pool_prefilter_concurrency),
+                args.prefilter_timeout,
+                retry=args.prefilter_retry,
+                retry_timeout=args.prefilter_retry_timeout,
+            )
+            if reachable_pool is None:
+                return 3
+            pool_items = reachable_pool
         # Пул проверяем жёстче: три попытки с паузой, чтобы сетевой сбой
         # на стороне Actions не выбивал рабочие серверы из подписки.
         white_alive = await check_pool(
@@ -2332,6 +2345,9 @@ def main() -> int:
     # пачка даёт ложные отказы (адрес открыт поодиночке и закрыт в списке).
     parser.add_argument("--prefilter-retry", type=int, default=0)
     parser.add_argument("--prefilter-retry-timeout", type=float, default=4.0)
+    # "off" — не отсеивать адреса пула по TCP: на мобильной сети такой фильтр
+    # даёт ложные отказы, а пул короткий, чтобы проверять его целиком.
+    parser.add_argument("--pool-prefilter", choices=["on", "off"], default="on")
     # Повторные попытки для новых кандидатов (не для пула): с мобильной сети
     # первый запрос часто упирается в таймаут, а со второго проходит. По
     # умолчанию 0 — на сервере в этом нет нужды, телефон включает 1.
