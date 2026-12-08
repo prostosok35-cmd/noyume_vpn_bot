@@ -5,7 +5,13 @@ import tempfile
 import urllib.parse
 
 from app.checker import EGRESS_SOURCES, _egress_code, _trace_fields
-from scripts.check_alive import _log_reason, exit_label, is_mobile, node_connected
+from scripts.check_alive import (
+    _log_reason,
+    alive_line,
+    exit_label,
+    is_mobile,
+    node_connected,
+)
 
 
 class MobileProtocolFilterTests(unittest.TestCase):
@@ -32,6 +38,27 @@ class CheckHostResultTests(unittest.TestCase):
         self.assertFalse(node_connected([{"error": "Connection timed out"}]))
         self.assertFalse(node_connected([]))
         self.assertIsNone(node_connected(None))
+
+
+class AliveLineTests(unittest.TestCase):
+    """В логе пула должен быть виден адрес выжившего, а не только количество."""
+
+    def test_includes_host_port_and_latency(self):
+        self.assertEqual(
+            alive_line(
+                {
+                    "parsed": {"host": "api.example.com", "port": 443},
+                    "latency": 812,
+                }
+            ),
+            "api.example.com:443 — 812 мс",
+        )
+
+    def test_without_latency_keeps_address(self):
+        self.assertEqual(
+            alive_line({"parsed": {"host": "1.2.3.4", "port": 80}, "latency": None}),
+            "1.2.3.4:80",
+        )
 
 
 class ExitLabelTests(unittest.TestCase):

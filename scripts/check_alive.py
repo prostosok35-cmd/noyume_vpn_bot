@@ -470,14 +470,29 @@ def parse_many(uris: list[str]) -> list[dict[str, Any]]:
     return items
 
 
+def alive_line(entry: dict[str, Any]) -> str:
+    """Строка для лога: «host:port — 812 мс»."""
+    item = entry["parsed"]
+    where = f"{item['host']}:{item['port']}"
+    latency = entry.get("latency")
+    return f"{where} — {latency} мс" if isinstance(latency, int) else where
+
+
 async def check_items(
-    checker: Checker, items: list[dict[str, Any]], label: str, retry: int = 0
+    checker: Checker,
+    items: list[dict[str, Any]],
+    label: str,
+    retry: int = 0,
+    show_alive: bool = False,
 ) -> list[dict[str, Any]]:
     """Проверяет конфиги и возвращает живые в исходном порядке.
 
     retry — число дополнительных попыток для пула: разовый сбой сети не повод
     выкидывать сервер, который только что работал. У публичных конфигов это
     главная причина «пул похудел»: сами серверы живы, а проверка не дошла.
+
+    show_alive — печатать адреса выживших: для пула важно видеть, кто именно
+    остаётся в подписке, а не только их количество.
     """
 
     if not items:
@@ -499,6 +514,10 @@ async def check_items(
     results = await asyncio.gather(*(one(item) for item in items))
     alive = [entry for entry in results if entry["ok"]]
     print(f"{label}: живых {len(alive)} из {len(items)}")
+    if show_alive and alive:
+        print("  выжили:")
+        for entry in alive:
+            print(f"    {alive_line(entry)}")
     if items and not alive:
         # «0 живых» без причины бесполезно: по одной строке видно, это сеть
         # оператора режет всё подряд или чекер не может поднять sing-box.
@@ -533,7 +552,11 @@ async def check_pool(
         batch = items[pos : pos + chunk]
         pos += len(batch)
         alive += await check_items(
-            checker, batch, f"{label} ({pos}/{len(items)})", retry=retry
+            checker,
+            batch,
+            f"{label} ({pos}/{len(items)})",
+            retry=retry,
+            show_alive=True,
         )
     if pos < len(items):
         print(
