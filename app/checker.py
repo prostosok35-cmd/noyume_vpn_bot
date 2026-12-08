@@ -30,6 +30,34 @@ CHECK_URLS = (
 # а выход бывает в Нидерландах или Германии, и имя «🇷🇺» тут вводит в заблуждение.
 EGRESS_URL = "http://ip-api.com/json/?fields=countryCode,country,query"
 
+# Варианты TLS для сети, которая режет рукопожатие: uTLS-отпечаток браузера
+# и/или фрагментация ClientHello. Пустая строка — как задано в конфиге.
+TLS_VARIANTS = {
+    "chrome": "uTLS chrome",
+    "fragment": "фрагментация TLS",
+    "chrome-fragment": "uTLS chrome + фрагментация",
+}
+
+
+def apply_variant(outbound: dict[str, Any], variant: str) -> dict[str, Any]:
+    """Копия outbound с выбранным вариантом TLS (для DPI на мобильной сети)."""
+    if not variant:
+        return outbound
+    tls = outbound.get("tls")
+    if not isinstance(tls, dict):
+        return outbound
+    out = dict(outbound)
+    tls_copy = dict(tls)
+    if "chrome" in variant:
+        utls = dict(tls_copy.get("utls") or {})
+        utls.update({"enabled": True, "fingerprint": "chrome"})
+        tls_copy["utls"] = utls
+    if "fragment" in variant:
+        tls_copy["fragment"] = True
+        tls_copy.setdefault("fragment_fallback_delay", "500ms")
+    out["tls"] = tls_copy
+    return out
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -103,9 +131,9 @@ def _singbox_outbound(outbound: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_config(
-    outbound: dict[str, Any], port: int, log_level: str = "error"
+    outbound: dict[str, Any], port: int, log_level: str = "error", variant: str = ""
 ) -> dict[str, Any]:
-    outbound = _singbox_outbound(outbound)
+    outbound = _singbox_outbound(apply_variant(outbound, variant))
     return {
         "log": {"level": log_level, "timestamp": True},
         "inbounds": [
@@ -122,9 +150,12 @@ def build_config(
 
 
 class Checker:
-    def __init__(self, binary: str, concurrency: int = 10, timeout: float = 7.0) -> None:
+    def __init__(
+        self, binary: str, concurrency: int = 10, timeout: float = 7.0, variant: str = ""
+    ) -> None:
         self.binary = binary
         self.timeout = timeout
+        self.variant = variant
         self._sem = asyncio.Semaphore(concurrency)
         self._session: aiohttp.ClientSession | None = None
         self.available = shutil.which(binary) is not None
@@ -152,7 +183,7 @@ class Checker:
             config_path = os.path.join(tmpdir, "config.json")
             log_path = os.path.join(tmpdir, "singbox.log")
             with open(config_path, "w", encoding="utf-8") as handle:
-                json.dump(build_config(outbound, port), handle)
+                json.dump(build_config(outbound, port, variant=self.variant), handle)
 
             # stderr пишем в файл: он остаётся читаемым после выхода процесса,
             # и по нему видно настоящую причину отказа.

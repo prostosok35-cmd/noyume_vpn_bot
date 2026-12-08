@@ -293,6 +293,7 @@ run_once() {
     --retry-fresh 1 \
     --prefilter-concurrency 24 \
     --prefilter-timeout 8 \
+    --tls-variant "${TLS_VARIANT:-}" \
     --max-checks-white 300 \
     --limit-white 150 \
     --skip-foreign \

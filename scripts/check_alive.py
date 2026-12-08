@@ -37,7 +37,7 @@ import aiohttp
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.checker import CHECK_URLS, Checker, build_config  # noqa: E402
+from app.checker import CHECK_URLS, TLS_VARIANTS, Checker, build_config  # noqa: E402
 from app.parser import iter_config_uris, parse_uri  # noqa: E402
 
 # Те же источники, что в cloudflare/worker.js: список подписки потом собирает воркер.
@@ -691,15 +691,20 @@ async def _stop_singbox(proc: asyncio.subprocess.Process, tmpdir: str) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+TLS_VARIANT = ""
+
+
 async def _start_singbox(
-    binary: str, outbound: dict[str, Any], log_level: str = "error"
+    binary: str, outbound: dict[str, Any], log_level: str = "error", variant: str = ""
 ) -> tuple[asyncio.subprocess.Process, int, str] | None:
     """Поднять sing-box с локальным mixed-входом на одном конфиге."""
     port = _free_port()
     tmpdir = tempfile.mkdtemp(prefix="tunnel-")
     config_path = os.path.join(tmpdir, "config.json")
     with open(config_path, "w", encoding="utf-8") as handle:
-        json.dump(build_config(outbound, port, log_level), handle)
+        json.dump(
+            build_config(outbound, port, log_level, variant=variant or TLS_VARIANT), handle
+        )
     log_path = os.path.join(tmpdir, "singbox.log")
     with open(log_path, "wb") as log_file:
         proc = await asyncio.create_subprocess_exec(
@@ -1423,9 +1428,11 @@ def _log_reason(path: str) -> str:
     return ""
 
 
-async def _why_singbox(binary: str, outbound: dict[str, Any]) -> tuple[bool, str]:
+async def _why_singbox(
+    binary: str, outbound: dict[str, Any], variant: str = ""
+) -> tuple[bool, str]:
     """Один запрос через sing-box с отладочным логом: что именно не вышло."""
-    started = await _start_singbox(binary, outbound, log_level="debug")
+    started = await _start_singbox(binary, outbound, log_level="debug", variant=variant)
     if not started:
         return False, "sing-box не запустился"
     proc, port, tmpdir = started
@@ -1817,15 +1824,28 @@ async def diag_host(
             f"конфиг из пула: {item['scheme']} · {transport} · {kind}"
             f" · SNI {tls.get('server_name') or '—'}"
         )
-        worked, text = await _why_singbox(binary, item["outbound"])
-        print(f"   sing-box по конфигу из пула: {text}")
-        if worked:
-            print("   → конфиг полностью проходит: сеть его пускает")
+        # Если конфиг не прошёл как есть, пробуем варианты TLS: на мобильных
+        # сетях ТСПУ часто режет именно ClientHello, а смена отпечатка или
+        # фрагментация возвращают соединение.
+        variants = [("как есть", "")] + list(TLS_VARIANTS.items())
+        for name, variant in variants:
+            worked, text = await _why_singbox(binary, item["outbound"], variant)
+            print(f"   sing-box ({name}): {text}")
+            if worked:
+                if variant:
+                    print(
+                        f"   → проходит вариант «{name}»: включите его для проверки —"
+                        f" --tls-variant {variant}"
+                    )
+                else:
+                    print("   → конфиг полностью проходит: сеть его пускает")
+                break
     return 0
 
 
 async def _run_inner(args: argparse.Namespace) -> int:
-    global CONTROL_PROXY, _CHECKER
+    global CONTROL_PROXY, _CHECKER, TLS_VARIANT
+    TLS_VARIANT = args.tls_variant
     url = args.url or os.getenv("ALIVE_URL", "")
     token = args.token or os.getenv("ALIVE_TOKEN", "")
 
@@ -1955,7 +1975,12 @@ async def _run_inner(args: argparse.Namespace) -> int:
     if site_up and not args.dry_run:
         await flush_pending(url, token)
 
-    checker = Checker(args.singbox, concurrency=args.concurrency, timeout=args.timeout)
+    checker = Checker(
+        args.singbox,
+        concurrency=args.concurrency,
+        timeout=args.timeout,
+        variant=args.tls_variant,
+    )
     _CHECKER = checker
     if not checker.available:
         print(f"sing-box не найден: {args.singbox}")
@@ -2314,6 +2339,14 @@ def main() -> int:
     # По умолчанию страна выхода вписывается в имя («🇳🇱 NL — выход»).
     parser.add_argument("--no-exit-geo", action="store_true")
     parser.add_argument("--exit-geo-concurrency", type=int, default=6)
+    # Вариант TLS для проверки: на мобильной сети ТСПУ режет ClientHello, и
+    # другой отпечаток/фрагментация могут вернуть соединение (--why-host
+    # показывает, какой вариант проходит).
+    parser.add_argument(
+        "--tls-variant",
+        default=os.getenv("SINGBOX_TLS_VARIANT", ""),
+        choices=["", *TLS_VARIANTS],
+    )
     # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.
     parser.add_argument("--origin", default=os.getenv("ALIVE_ORIGIN", ""))
     try:
