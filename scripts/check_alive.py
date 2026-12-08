@@ -41,6 +41,7 @@ from app.checker import (  # noqa: E402
     CHECK_URLS,
     TLS_VARIANTS,
     Checker,
+    _ipv4,
     build_config,
     check_targets,
 )
@@ -69,6 +70,9 @@ WHITELIST_SOURCES = (
     "https://raw.githubusercontent.com/artembsk/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
     # Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
     IGARECK + "BLACK_VLESS_RUS_mobile.txt",
+    # Подписка под белые списки, пересобирается каждый час: свежие адреса
+    # появляются быстрее, чем в статических сборниках.
+    "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
 )
 REGULAR_SOURCES = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
@@ -387,7 +391,20 @@ async def prefilter(
     return alive
 
 
-async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
+def pool_url(url: str, scope: str) -> str:
+    """Пул на сайте: общий или только телефонный (его перепроверяет Termux).
+
+    Actions перепроверяет свой пул сам; телефону незачем тратить на него
+    половину прогона, если с этой SIM эти адреса всё равно не открываются.
+    """
+    if scope == "phone":
+        return url + ("&" if "?" in url else "?") + "pool=phone"
+    return url
+
+
+async def fetch_pool(
+    url: str, token: str, scope: str = "all"
+) -> tuple[list[str], list[str], bool]:
     """Текущий пул подписки с воркера: (белые, обычные).
 
     Три попытки не зря: с мобильного сети один таймаут — обычное дело, а из-за
@@ -399,12 +416,13 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
     # 20 секунд на попытку регулярно кончались таймаутом, и прогон шёл «с нуля».
     timeout = aiohttp.ClientTimeout(total=60, connect=20)
     data: dict[str, Any] | None = None
+    target = pool_url(url, scope)
     for attempt in range(3):
         try:
             async with aiohttp.ClientSession(
                 timeout=timeout, connector=site_connector(), proxy=control_proxy()
             ) as session:
-                async with session.get(url, headers={"x-alive-token": token}) as response:
+                async with session.get(target, headers={"x-alive-token": token}) as response:
                     if response.status != 200:
                         print(f"пул: HTTP {response.status}, собираем с нуля")
                         return [], [], False
@@ -418,6 +436,14 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
             return [], [], False
     if data is None:
         return [], [], False
+    # Телефонного пула ещё нет (первый прогон, таблица очищена) — не идём
+    # собирать всё с нуля, а перепроверяем общий пул, как раньше.
+    if scope == "phone" and (
+        data.get("ok") is False
+        or ("white" not in data and "regular" not in data)
+    ):
+        print("телефонный пул пуст или недоступен — беру общий пул")
+        return await fetch_pool(url, token)
     # Без верного токена воркер отвечает 200 и сводкой {"servers": N} — без
     # списков. Раньше это выглядело как «пул пуст», и прогон зря собирал всё
     # с нуля, не перепроверив текущую подписку.
@@ -429,7 +455,8 @@ async def fetch_pool(url: str, token: str) -> tuple[list[str], list[str], bool]:
         return [], [], False
     white = [uri for uri in data.get("white", []) if isinstance(uri, str)]
     regular = [uri for uri in data.get("regular", []) if isinstance(uri, str)]
-    print(f"пул с воркера: белых {len(white)}, обычных {len(regular)}")
+    where = " (телефонный)" if scope == "phone" else ""
+    print(f"пул с воркера{where}: белых {len(white)}, обычных {len(regular)}")
     # Третий элемент — прочитался ли пул вообще. Если нет, воркер при публикации
     # заменит пул целиком, и слабый добор может выкинуть из подписки рабочие
     # серверы, которые просто не удалось перепроверить.
@@ -484,6 +511,7 @@ async def check_items(
     label: str,
     retry: int = 0,
     show_alive: bool = False,
+    variant_retry: str = "",
 ) -> list[dict[str, Any]]:
     """Проверяет конфиги и возвращает живые в исходном порядке.
 
@@ -493,6 +521,10 @@ async def check_items(
 
     show_alive — печатать адреса выживших: для пула важно видеть, кто именно
     остаётся в подписке, а не только их количество.
+
+    variant_retry — TLS-вариант для последней попытки (пусто — не повторять):
+    адрес прошёл TCP, но рукопожатие оборвалось, а с uTLS/фрагментацией
+    тот же конфиг иногда проходит.
     """
 
     if not items:
@@ -509,6 +541,13 @@ async def check_items(
                 break
             if attempt + 1 < attempts:
                 await asyncio.sleep(1.5)
+        # Последний шанс для адресов, которые прошли TCP, но оборвались на
+        # рукопожатии: тот же конфиг с uTLS/фрагментацией. Только для новых
+        # кандидатов и только один раз — пул и так проверяется тремя попытками.
+        if not ok and variant_retry:
+            ok, latency, error = await checker.check(
+                item["outbound"], variant=variant_retry
+            )
         return {"ok": ok, "latency": latency, "error": error, "parsed": item}
 
     results = await asyncio.gather(*(one(item) for item in items))
@@ -654,6 +693,42 @@ def candidate_key(item: dict[str, Any]) -> tuple[int, int, int, int]:
     # Локация — последней: качество обхода важнее географии, но при равном
     # качестве первыми проверяются зарубежные адреса (и неопознанные).
     return (port, sni_rank(item), 0 if is_reality(item) else 1, 1 if looks_russian(item) else 0)
+
+
+def _ip24(host: str) -> str:
+    """Первые три октета IPv4-литерала; пусто для имени или IPv6."""
+    try:
+        socket.inet_aton(str(host))
+    except OSError:
+        return ""
+    return str(host).rsplit(".", 1)[0]
+
+
+def known_subnets(uris: list[str]) -> set[str]:
+    """/24 сетей, на которых уже работал хотя бы один узел.
+
+    Сеть оператора пускает не «всё российское», а отдельные сети: адреса
+    одного провайдера (82.202.17x–18x) проходили, соседние — нет. Поэтому
+    отвергнутых кандидатов сначала перепроверяем на знакомых /24.
+    """
+    subnets: set[str] = set()
+    for uri in uris:
+        item = parse_uri(uri)
+        if not item:
+            continue
+        host = str(item.get("host") or "")
+        # IP-литерал не резолвим: на телефоне DNS может ответить мусором,
+        # а для сети это лишний запрос.
+        subnet = _ip24(host) or _ip24(_ipv4(host))
+        if subnet:
+            subnets.add(subnet)
+    return subnets
+
+
+def retry_key(item: dict[str, Any], subnets: set[str]) -> tuple[int, ...]:
+    """Порядок повтора: сначала адреса из сетей, которые уже работали."""
+    familiar = 0 if _ip24(str(item.get("host") or "")) in subnets else 1
+    return (familiar, *candidate_key(item))
 
 
 def candidates_url(alive_url: str) -> str:
@@ -2073,7 +2148,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # pool_loaded: пул реально прочитан, а не «собираем с нуля» после таймаута.
     pool_loaded = bool(args.fresh)
     if not args.fresh:
-        pool_white, pool_regular, pool_loaded = await fetch_pool(url, token)
+        pool_white, pool_regular, pool_loaded = await fetch_pool(
+            url, token, scope=args.pool_scope
+        )
         # Старый пул тоже чистим: держим только TCP (на любых портах),
         # UDP-конфиги чекер не проверяет и из пула больше не держим.
         # В ручном режиме --foreign-only белые из пула выбрасываются (их
@@ -2165,6 +2242,38 @@ async def _run_inner(args: argparse.Namespace) -> int:
         reachable = await prefilter(
             candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
         )
+        # Повтор отвергнутых малыми пачками: на мобильной сети пачка SYN
+        # отказывает там, где одиночный адрес открывается (в пуле это уже
+        # проверено на 185.178.208.167). Сортируем по знакомым /24: сеть
+        # оператора пускает не «всё российское», а отдельные сети.
+        if args.prefilter_retry > 0 and in_budget():
+            found = {id(item) for item in reachable}
+            missed = [item for item in candidates if id(item) not in found]
+            known = known_subnets(
+                read_pool_cache()
+                + [entry["parsed"]["uri"] for entry in white_alive + regular_alive]
+            )
+            missed.sort(key=lambda item: retry_key(item, known))
+            if args.prefilter_retry_max > 0:
+                missed = missed[: args.prefilter_retry_max]
+            if missed:
+                print(
+                    f"белые: перепроверяю {len(missed)} отвергнутых по "
+                    f"{args.prefilter_retry} соединения — одиночный адрес сеть "
+                    "пускает там, где пачка отказывает",
+                    flush=True,
+                )
+                again = await prefilter(
+                    missed,
+                    args.prefilter_retry,
+                    args.prefilter_retry_timeout,
+                    "белые: повтор",
+                )
+                if again:
+                    order = {id(item): index for index, item in enumerate(candidates)}
+                    reachable = sorted(
+                        reachable + again, key=lambda item: order[id(item)]
+                    )
         reachable.sort(key=candidate_key)
 
         # Ступень 2: дорогая проверка трафиком — только по отсеянным адресам,
@@ -2178,7 +2287,12 @@ async def _run_inner(args: argparse.Namespace) -> int:
             and len(white_alive) < args.limit_white
         ):
             remaining = args.limit_white - len(white_alive)
-            take = min(budget, len(reachable) - pos, max(args.min_batch, remaining * 3))
+            take = min(
+                budget,
+                len(reachable) - pos,
+                max(args.min_batch, remaining * 3),
+                args.check_batch,
+            )
             batch = reachable[pos : pos + take]
             pos += take
             budget -= take
@@ -2188,6 +2302,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
                 batch,
                 f"новые · белые (до {pos}/{len(reachable)})",
                 retry=args.retry_fresh,
+                variant_retry=args.tls_retry,
             )
             fresh.sort(key=order_key)
             white_alive += fresh
@@ -2368,13 +2483,25 @@ def main() -> int:
     # пачка даёт ложные отказы (адрес открыт поодиночке и закрыт в списке).
     parser.add_argument("--prefilter-retry", type=int, default=0)
     parser.add_argument("--prefilter-retry-timeout", type=float, default=4.0)
+    # Потолок повтора отвергнутых: 0 — без потолка. На телефоне 80 адресов,
+    # чтобы повтор не съел весь 20-минутный бюджет.
+    parser.add_argument("--prefilter-retry-max", type=int, default=0)
     # "off" — не отсеивать адреса пула по TCP: на мобильной сети такой фильтр
     # даёт ложные отказы, а пул короткий, чтобы проверять его целиком.
     parser.add_argument("--pool-prefilter", choices=["on", "off"], default="on")
+    # "phone" — с телефона перепроверять только его пул: Actions-пул живёт
+    # отдельно и перепроверяется самим Actions.
+    parser.add_argument("--pool-scope", choices=["all", "phone"], default="all")
     # Повторные попытки для новых кандидатов (не для пула): с мобильной сети
     # первый запрос часто упирается в таймаут, а со второго проходит. По
     # умолчанию 0 — на сервере в этом нет нужды, телефон включает 1.
     parser.add_argument("--retry-fresh", type=int, default=0)
+    # Повтор с другим TLS-вариантом для прошедших TCP, но упавших на
+    # рукопожатии. Пусто — не повторять; телефон включает chrome-fragment.
+    parser.add_argument("--tls-retry", default="")
+    # Размер порции дорогих проверок: между порциями видно, не вышел ли
+    # бюджет, поэтому телефон берёт 40, а не все прошедшие TCP сразу.
+    parser.add_argument("--check-batch", type=int, default=120)
     # Бюджет дорогих проверок трафиком (ступень 2).
     parser.add_argument("--max-checks-white", type=int, default=400)
     parser.add_argument("--max-checks-regular", type=int, default=120)

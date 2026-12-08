@@ -90,6 +90,9 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/artembsk/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
   // Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
   IGARECK + "BLACK_VLESS_RUS_mobile.txt",
+  // Подписка под белые списки, пересобирается каждый час: свежие адреса
+  // появляются быстрее, чем в статических сборниках.
+  "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
 ];
 
 // Обычные публичные сборники — только для группы «обычные серверы».
@@ -2134,6 +2137,20 @@ export default {
         // С токеном отдаём сам пул: по нему Actions перепроверяет старые серверы,
         // прежде чем добирать новые (так список не прыгает).
         if (request.headers.get("x-alive-token") === aliveToken(env)) {
+          // ?pool=phone — только пул с телефона: Actions перепроверяет свой
+          // пул сам, и телефону незачем тратить на него половину прогона.
+          if (url.searchParams.get("pool") === "phone") {
+            const phone = await readAliveTable(env, "alive_phone");
+            if (!phone) return json({ ok: false, reason: "телефонный пул пуст" });
+            return json({
+              ok: true,
+              white: phone.items.filter((item) => item.group === "white").map((item) => item.uri),
+              regular: phone.items.filter((item) => item.group === "regular").map((item) => item.uri),
+              checked: phone.checked,
+              updated_at: new Date(phone.updated_at).toISOString(),
+              phone: true,
+            });
+          }
           const pool = await readAlivePool(env);
           return json(pool || { ok: false, reason: "пул пуст" });
         }

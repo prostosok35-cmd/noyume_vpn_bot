@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 
 import os
@@ -6,11 +7,16 @@ import urllib.parse
 
 from app.checker import EGRESS_SOURCES, _egress_code, _trace_fields
 from scripts.check_alive import (
+    _ip24,
     _log_reason,
     alive_line,
+    check_items,
     exit_label,
     is_mobile,
+    known_subnets,
     node_connected,
+    pool_url,
+    retry_key,
 )
 
 
@@ -158,6 +164,85 @@ class LogReasonTests(unittest.TestCase):
             "INFO [55] connection: dial tcp 1.2.3.4:443: connect: connection reset\n"
         )
         self.assertIn("connection reset", reason)
+
+
+class PrefilterRetryTests(unittest.TestCase):
+    """Повтор отвергнутых идёт по знакомым сетям, а не по всему списку."""
+
+    def test_ip24_only_for_ip_literals(self):
+        self.assertEqual(_ip24("82.202.180.133"), "82.202.180")
+        self.assertEqual(_ip24("api.example.com"), "")
+
+    def test_known_subnets_resolves_host(self):
+        from scripts import check_alive as module
+
+        original = module._ipv4
+        module._ipv4 = lambda host, port=None: (
+            "82.202.180.133" if "example" in host else ""
+        )
+        try:
+            subnets = known_subnets(
+                [
+                    "vless://12345678-1234-1234-1234-123456789012@api.example.com:443?security=tls&sni=x#x",
+                    "vless://12345678-1234-1234-1234-123456789012@1.2.3.4:443?security=tls&sni=x#x",
+                ]
+            )
+        finally:
+            module._ipv4 = original
+        self.assertIn("82.202.180", subnets)
+        self.assertIn("1.2.3", subnets)
+
+    def test_retry_key_prefers_familiar_subnet(self):
+        base = {
+            "host": "82.202.180.133",
+            "port": 443,
+            "scheme": "vless",
+            "outbound": {"tls": {"server_name": "gosuslugi.ru"}},
+            "uri": "vless://id@82.202.180.133:443?security=tls&sni=gosuslugi.ru#x",
+        }
+        other = dict(base, host="5.5.5.5")
+        self.assertEqual(retry_key(base, {"82.202.180"})[0], 0)
+        self.assertEqual(retry_key(other, {"82.202.180"})[0], 1)
+
+
+class PoolScopeUrlTests(unittest.TestCase):
+    def test_phone_scope_adds_query(self):
+        self.assertEqual(
+            pool_url("https://site/alive", "phone"),
+            "https://site/alive?pool=phone",
+        )
+        self.assertEqual(
+            pool_url("https://site/alive?x=1", "phone"),
+            "https://site/alive?x=1&pool=phone",
+        )
+        self.assertEqual(pool_url("https://site/alive", "all"), "https://site/alive")
+
+
+class TlsRetryTests(unittest.TestCase):
+    """Конфиг, упавший на обычном TLS, получает один шанс с другим вариантом."""
+
+    class FakeChecker:
+        def __init__(self):
+            self.variants = []
+
+        async def check(self, outbound, variant=None):
+            self.variants.append(variant)
+            if variant == "chrome-fragment":
+                return True, 42, None
+            return False, None, "handshake"
+
+    def test_retries_once_with_variant(self):
+        checker = self.FakeChecker()
+        alive = asyncio.run(
+            check_items(
+                checker,
+                [{"outbound": {"type": "vless"}}],
+                "тест",
+                variant_retry="chrome-fragment",
+            )
+        )
+        self.assertEqual(len(alive), 1)
+        self.assertEqual(checker.variants, [None, "chrome-fragment"])
 
 
 if __name__ == "__main__":

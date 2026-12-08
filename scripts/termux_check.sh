@@ -294,10 +294,14 @@ run_once() {
     --prefilter-concurrency 24 \
     --prefilter-timeout 8 \
     --prefilter-retry 4 \
-    --prefilter-retry-timeout 4 \
+    --prefilter-retry-timeout 6 \
+    --prefilter-retry-max 80 \
     --pool-prefilter off \
+    --pool-scope phone \
     --tls-variant "${TLS_VARIANT:-}" \
-    --max-checks-white 300 \
+    --tls-retry chrome-fragment \
+    --check-batch 40 \
+    --max-checks-white 600 \
     --limit-white 150 \
     --skip-foreign \
     --no-ru-probe \

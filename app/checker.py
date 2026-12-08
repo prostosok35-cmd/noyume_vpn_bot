@@ -259,8 +259,14 @@ class Checker:
         if self._session and not self._session.closed:
             await self._session.close()
 
-    async def check(self, outbound: dict[str, Any]) -> tuple[bool, int | None, str | None]:
-        """Возвращает (работает, задержка в мс, текст ошибки)."""
+    async def check(
+        self, outbound: dict[str, Any], variant: str | None = None
+    ) -> tuple[bool, int | None, str | None]:
+        """Возвращает (работает, задержка в мс, текст ошибки).
+
+        variant — переопределить TLS-вариант для одной попытки: повтор с
+        uTLS/фрагментацией, когда обычное рукопожатие оборвалось.
+        """
         if not self.available:
             return False, None, "sing-box не найден"
 
@@ -270,7 +276,14 @@ class Checker:
             config_path = os.path.join(tmpdir, "config.json")
             log_path = os.path.join(tmpdir, "singbox.log")
             with open(config_path, "w", encoding="utf-8") as handle:
-                json.dump(build_config(outbound, port, variant=self.variant), handle)
+                json.dump(
+                    build_config(
+                        outbound,
+                        port,
+                        variant=self.variant if variant is None else variant,
+                    ),
+                    handle,
+                )
 
             # stderr пишем в файл: он остаётся читаемым после выхода процесса,
             # и по нему видно настоящую причину отказа.
