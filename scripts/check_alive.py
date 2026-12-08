@@ -1674,7 +1674,7 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
 
 
 async def direct_gate(
-    items: list[dict[str, Any]], concurrency: int = 32, timeout: float = 5.0
+    items: list[dict[str, Any]], concurrency: int = 8, timeout: float = 5.0
 ) -> list[dict[str, Any]] | None:
     """Какие адреса пула сеть реально пропускает: None — нет прямого выхода.
 
@@ -1706,9 +1706,10 @@ async def direct_gate(
         return None
     if not items:
         return []
-    # Настройки — из обёртки, а не зашитые: раньше здесь стояли 32×5 с, и на
-    # телефоне пул проверялся жёстче кандидатов — живые адреса отсекались по
-    # таймауту, хотя поодиночке проходили (TCP и TLS за 156–336 мс).
+    # Параллелизм у пула меньше, чем у кандидатов: мобильная сеть при десятках
+    # одновременных SYN режет больше адресов, чем пускает поодиночке (пул — 2
+    # из 121, а --why-host на тот же адрес через минуту — открыт). Пул короткий,
+    # лишние секунды тут не важны; у кандидатов свои настройки из обёртки.
     reachable = await prefilter(items, concurrency, timeout, "пул: прямой путь")
     if not reachable:
         print(
@@ -2033,7 +2034,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
         }
         # Прежде чем тратить бюджет: до каких адресов пула есть прямой путь.
         reachable_pool = await direct_gate(
-            pool_items, args.prefilter_concurrency, args.prefilter_timeout
+            pool_items,
+            min(args.prefilter_concurrency, args.pool_prefilter_concurrency),
+            args.prefilter_timeout,
         )
         if reachable_pool is None:
             return 3
@@ -2281,6 +2284,9 @@ def main() -> int:
     # 4 с, а не 2.5: TCP-рукопожатие до мобильного/далёкого узла с потерей
     # пакетов не укладывается в 2.5 с, и живой сервер отсекался ещё до sing-box.
     parser.add_argument("--prefilter-timeout", type=float, default=4.0)
+    # Отдельный, меньший параллелизм для пула: он короткий, а мобильная сеть
+    # при десятках одновременных SYN режет живые адреса.
+    parser.add_argument("--pool-prefilter-concurrency", type=int, default=8)
     # Повторные попытки для новых кандидатов (не для пула): с мобильной сети
     # первый запрос часто упирается в таймаут, а со второго проходит. По
     # умолчанию 0 — на сервере в этом нет нужды, телефон включает 1.
