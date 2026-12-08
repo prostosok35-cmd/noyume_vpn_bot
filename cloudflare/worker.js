@@ -82,6 +82,12 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
   "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
   "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
+  // Вторая мобильная подписка igareck (150 CIDR-конфигов): в основном
+  // репозитории файл удалён (404), но в форках сохранился, и адреса там
+  // другие — именно их и проверяет телефон.
+  "https://raw.githubusercontent.com/RuslanStrogov/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
+  "https://raw.githubusercontent.com/SeamniZ/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
+  "https://raw.githubusercontent.com/artembsk/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
   // Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
   IGARECK + "BLACK_VLESS_RUS_mobile.txt",
 ];

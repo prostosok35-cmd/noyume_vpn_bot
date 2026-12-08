@@ -25,6 +25,11 @@ CHECK_URLS = (
     "http://connectivitycheck.gstatic.com/generate_204",
 )
 
+# Страна выхода — через уже поднятый туннель, обычным HTTP-запросом к geo-API.
+# По ней видно, куда VPN реально выпускает: у белых списков вход российский,
+# а выход бывает в Нидерландах или Германии, и имя «🇷🇺» тут вводит в заблуждение.
+EGRESS_URL = "http://ip-api.com/json/?fields=countryCode,country,query"
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -193,6 +198,64 @@ class Checker:
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 _ = started
             return ok, latency, error
+
+    async def egress_country(self, outbound: dict[str, Any], timeout: float = 8.0) -> str:
+        """Страна выхода конфига ("NL"), иначе пустая строка.
+
+        Отдельный запуск sing-box, а не ещё один запрос внутри check(): выход
+        определяется только у выживших конфигов и не удлиняет проверку мёртвых.
+        """
+        if not self.available:
+            return ""
+        port = _free_port()
+        tmpdir = tempfile.mkdtemp(prefix="sb-egress-")
+        config_path = os.path.join(tmpdir, "config.json")
+        log_path = os.path.join(tmpdir, "singbox.log")
+        with open(config_path, "w", encoding="utf-8") as handle:
+            json.dump(build_config(outbound, port), handle)
+        with open(log_path, "wb") as log_file:
+            proc = await asyncio.create_subprocess_exec(
+                self.binary,
+                "run",
+                "-c",
+                config_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=log_file,
+            )
+        code = ""
+        try:
+            if await self._wait_port(port, proc, timeout=5.0):
+                try:
+                    async with aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False
+                    ) as session:
+                        async with session.get(
+                            EGRESS_URL, proxy=f"http://127.0.0.1:{port}"
+                        ) as response:
+                            if response.status == 200:
+                                data = await response.json(content_type=None)
+                                if isinstance(data, dict):
+                                    code = str(data.get("countryCode") or "").upper()
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    code = ""
+        finally:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        return code if len(code) == 2 and code.isalpha() else ""
 
     async def _probe(self, port: int) -> tuple[bool, int | None, str | None]:
         """HTTP-запрос через локальный прокси и очередь резервных адресов.

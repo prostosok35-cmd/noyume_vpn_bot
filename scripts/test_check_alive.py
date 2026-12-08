@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.check_alive import is_mobile, node_connected
+from scripts.check_alive import exit_label, is_mobile, node_connected
 
 
 class MobileProtocolFilterTests(unittest.TestCase):
@@ -27,6 +27,23 @@ class CheckHostResultTests(unittest.TestCase):
         self.assertFalse(node_connected([{"error": "Connection timed out"}]))
         self.assertFalse(node_connected([]))
         self.assertIsNone(node_connected(None))
+
+
+class ExitLabelTests(unittest.TestCase):
+    """Страна выхода в имени не должна спорить с флагом страны входа."""
+
+    def test_prefixes_exit_country(self):
+        self.assertEqual(
+            exit_label("NL", "🇪🇪 Estonia [*CIDR] VK"),
+            "🇳🇱 NL — выход · 🇪🇪 Estonia [*CIDR] VK",
+        )
+
+    def test_empty_country_keeps_name(self):
+        self.assertEqual(exit_label("", "сервер"), "сервер")
+
+    def test_does_not_duplicate_prefix(self):
+        once = exit_label("DE", "Германия")
+        self.assertEqual(exit_label("DE", once), once)
 
 
 if __name__ == "__main__":

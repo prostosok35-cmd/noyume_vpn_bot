@@ -220,7 +220,8 @@ if [ "${1:-}" = "--why-uri" ]; then
     --token "$ALIVE_TOKEN" \
     --origin phone \
     --singbox "$(command -v sing-box || echo sing-box)" \
-    --why-uri "${2:-}"
+    --why-uri "${2:-}" \
+    --why "${3:-5}"
   exit $?
 fi
 

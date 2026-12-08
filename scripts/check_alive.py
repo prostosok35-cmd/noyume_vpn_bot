@@ -54,6 +54,13 @@ WHITELIST_SOURCES = (
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr2_ru.txt",
     "https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt",
     "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
+    # Вторая мобильная подписка igareck (150 CIDR-конфигов): в основном
+    # репозитории файл удалён и отдаёт 404, зато в форках он сохранился.
+    # Адреса там другие (36, 58 и 9 российских), поэтому проверка отбирает
+    # из них то, что пропускает сеть оператора.
+    "https://raw.githubusercontent.com/RuslanStrogov/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
+    "https://raw.githubusercontent.com/SeamniZ/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
+    "https://raw.githubusercontent.com/artembsk/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
     # Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
     IGARECK + "BLACK_VLESS_RUS_mobile.txt",
 )
@@ -950,6 +957,52 @@ async def decorate_flags(items: list[dict[str, Any]], chunk: int = 100) -> None:
         item["uri"] = uri.split("#", 1)[0] + "#" + quote(f"{flag} {label}")
         added += 1
     print(f"иконки стран: добавлены {added} из {len(missing)}")
+
+
+def exit_label(code: str, label: str) -> str:
+    """«🇳🇱 NL — выход · <имя>»: страна, куда сервер реально выпускает трафик.
+
+    Слово «выход» отделяет метку от флага страны входа, который источники уже
+    пишут в имени: у белых списков вход почти всегда российский, и без этого
+    все они выглядели как 🇷🇺, даже когда выход в Амстердаме.
+    """
+    flag = flag_emoji(code)
+    if not flag:
+        return label
+    prefix = f"{flag} {code.upper()} — выход"
+    if label.startswith(prefix):
+        return label
+    return f"{prefix} · {label}" if label else prefix
+
+
+async def attach_exit_country(
+    checker: Checker, entries: list[dict[str, Any]], concurrency: int = 6
+) -> None:
+    """Вписывает в имена реальную страну выхода — только у выживших конфигов.
+
+    Один запуск sing-box на конфиг: у мертвых ничего не спрашиваем, поэтому
+    прогон удлиняется секундами, а не минутами. Не ответило — имя остаётся
+    прежним, подписка не портится.
+    """
+    if not entries:
+        return
+    sem = asyncio.Semaphore(max(1, concurrency))
+    found = 0
+
+    async def one(entry: dict[str, Any]) -> None:
+        nonlocal found
+        item = entry["parsed"]
+        async with sem:
+            code = await checker.egress_country(item["outbound"])
+        if not code:
+            return
+        uri = str(item.get("uri") or "")
+        label = unquote(uri.split("#", 1)[1]) if "#" in uri else f"{item['host']}:{item['port']}"
+        item["uri"] = uri.split("#", 1)[0] + "#" + quote(exit_label(code, label))
+        found += 1
+
+    await asyncio.gather(*(one(entry) for entry in entries))
+    print(f"страна выхода: определена у {found} из {len(entries)}")
 
 
 # Узлы check-host.net в РФ: единственный доступный из Actions способ увидеть,
@@ -2023,6 +2076,13 @@ async def _run_inner(args: argparse.Namespace) -> int:
         white_alive = reorder_by_ru(white_alive, reach)
         regular_alive = reorder_by_ru(regular_alive, reach)
 
+    # Страна выхода — до иконок стран: иначе decorate_flags первым впишет
+    # флаг страны входа (у белых это почти всегда 🇷🇺) и запись уже не тронет.
+    if not args.no_exit_geo:
+        await attach_exit_country(
+            checker, white_alive, concurrency=args.exit_geo_concurrency
+        )
+
     # Иконки стран — до публикации: в Happ у каждой записи должна быть страна.
     if not args.no_flags:
         await decorate_flags([entry["parsed"] for entry in white_alive + regular_alive])
@@ -2172,6 +2232,10 @@ def main() -> int:
     parser.add_argument("--pool-share", type=float, default=0.5)
     # --no-flags: не дописывать иконки стран (если geo-API недоступен).
     parser.add_argument("--no-flags", action="store_true")
+    # --no-exit-geo: не выяснять, куда сервер реально выпускает трафик.
+    # По умолчанию страна выхода вписывается в имя («🇳🇱 NL — выход»).
+    parser.add_argument("--no-exit-geo", action="store_true")
+    parser.add_argument("--exit-geo-concurrency", type=int, default=6)
     # Откуда пул: пусто — GitHub Actions, "phone" — Termux на телефоне.
     parser.add_argument("--origin", default=os.getenv("ALIVE_ORIGIN", ""))
     try:
