@@ -20,6 +20,11 @@ name: Живые конфиги
 # (0 запусков при полностью правильной настройке). Поэтому основной триггер —
 # воркер: он дёргает workflow_dispatch по API, когда пул старше 50 минут.
 # Этот блок schedule оставлен как второй шанс, если GitHub починят.
+#
+# Защита от «тихого» отключения: GitHub выключает scheduled workflows после
+# 60 дней без активности репозитория. В конце каждого запуска коммитим
+# results/last-run.json в отдельную ветку results — это активность.
+# Плюс heartbeat в воркер: если Actions замолчит, /monitor пришлёт алерт в TG.
 
 on:
   schedule:
@@ -27,7 +32,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: alive-configs
@@ -47,7 +52,7 @@ jobs:
       # в репозитории и приезжает вместе с checkout. Благодаря этому
       # прогон не падает из-за незаполненного секрета репозитория.
       ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN }}
-      SINGBOX_BIN: /opt/sing-box/sing-box
+      SINGBOX_BIN: ${{ github.workspace }}/.singbox/sing-box
     steps:
       - uses: actions/checkout@v4
 
@@ -58,20 +63,30 @@ jobs:
       - name: Зависимости
         run: python -m pip install --quiet aiohttp
 
+      - name: Кэш sing-box
+        id: singbox-cache
+        uses: actions/cache@v4
+        with:
+          path: .singbox
+          key: sing-box-${{ runner.os }}-1.14.7
+
       - name: sing-box
+        if: steps.singbox-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           VERSION=1.14.7
           curl -fsSL -o /tmp/sing-box.tar.gz \
             "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
           tar -xzf /tmp/sing-box.tar.gz -C /tmp
-          mkdir -p /opt/sing-box
-          mv "/tmp/sing-box-${VERSION}-linux-amd64/sing-box" /opt/sing-box/sing-box
-          chmod +x /opt/sing-box/sing-box
-          /opt/sing-box/sing-box version
+          mkdir -p .singbox
+          mv "/tmp/sing-box-${VERSION}-linux-amd64/sing-box" .singbox/sing-box
+          chmod +x .singbox/sing-box
+          .singbox/sing-box version
 
       - name: Проверить и опубликовать
         run: |
+          # Кэш actions/cache может восстановить файл без бита выполнения.
+          chmod +x "$SINGBOX_BIN"
           # Секрет репозитория в приоритете; нет — берём токен из файла
           # в репозитории, чтобы публикация работала без ручных шагов.
           if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
@@ -86,3 +101,45 @@ jobs:
             --max-checks-regular 130 \
             --ru-probe-limit 24 \
             --budget-minutes 15
+
+      - name: Heartbeat
+        if: always()
+        run: |
+          set -euo pipefail
+          base="${ALIVE_URL%/alive}"
+          if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
+            ALIVE_TOKEN="$(head -n1 secrets/alive-token.txt | tr -d '[:space:]')"
+            export ALIVE_TOKEN
+          fi
+          if [ -z "${ALIVE_TOKEN:-}" ]; then
+            echo "ALIVE_TOKEN не задан — heartbeat не отправлен"
+            exit 1
+          fi
+          ok=false
+          [ "${{ job.status }}" = "success" ] && ok=true
+          curl -fsS --max-time 30 -X POST "$base/heartbeat" \
+            -H "Authorization: Bearer $ALIVE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"run_id\":\"$GITHUB_RUN_ID\",\"ts\":$(date +%s),\"ok\":$ok}"
+
+      - name: Отметка активности в ветке results
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "noyume-vpn-bot"
+          git config user.email "noyume-vpn-bot@users.noreply.github.com"
+          git fetch origin results:results 2>/dev/null || true
+          if git rev-parse --verify results >/dev/null 2>&1; then
+            git checkout results
+          else
+            git checkout --orphan results
+            # Без || true: если удаление не сработает, лучше упасть, чем
+            # закоммитить в ветку results весь репозиторий.
+            git rm -rf . >/dev/null 2>&1
+          fi
+          mkdir -p results
+          printf '{"run_id":"%s","ts":%s,"status":"%s"}\n' \
+            "$GITHUB_RUN_ID" "$(date +%s)" "${{ job.status }}" > results/last-run.json
+          git add results/last-run.json
+          git commit -m "chore(results): run $GITHUB_RUN_ID"
+          git push origin results

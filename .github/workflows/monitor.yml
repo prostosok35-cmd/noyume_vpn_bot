@@ -1,0 +1,53 @@
+name: Монитор проверки
+
+# Deadman's switch для основного workflow check-alive.yml.
+#
+# Cloudflare Cron Trigger у Sites сейчас недоступен (интеграция не даёт
+# управлять расписанием воркера), поэтому монитор ходит из GitHub Actions.
+# Раз в час, а не раз в 15 минут: каждый запуск — минуты раннера, а основной
+# workflow и так впритык к бесплатным 2000 минутам. При heartbeat старше
+# 4 часов /monitor присылает алерт в Telegram; час задержки ничего не меняет.
+#
+# Этот workflow тоже scheduled, поэтому теоретически попадает под 60-дневное
+# отключение. Но check-alive.yml коммитит results/ в ветку results — это
+# активность репозитория. Если основной workflow умрёт, монитор успеет
+# прислать алерт задолго до 60 дней.
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alive-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ALIVE_URL: https://noyume-vpn-90fo5n.freebuff.site/alive
+      ALIVE_TOKEN: ${{ secrets.ALIVE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Проверить heartbeat
+        run: |
+          set -euo pipefail
+          base="${ALIVE_URL%/alive}"
+          if [ -z "${ALIVE_TOKEN:-}" ] && [ -f secrets/alive-token.txt ]; then
+            ALIVE_TOKEN="$(head -n1 secrets/alive-token.txt | tr -d '[:space:]')"
+            export ALIVE_TOKEN
+          fi
+          if [ -z "${ALIVE_TOKEN:-}" ]; then
+            echo "ALIVE_TOKEN не задан — монитор не может проверить сайт"
+            exit 1
+          fi
+          # 503 от /monitor означает «Actions замолчал»; curl -f уронит job,
+          # а воркер уже отправил алерт в Telegram.
+          curl -fsS --max-time 30 "$base/monitor" \
+            -H "Authorization: Bearer $ALIVE_TOKEN"

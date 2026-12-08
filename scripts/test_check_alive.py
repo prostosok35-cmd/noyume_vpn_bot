@@ -11,6 +11,7 @@ from scripts.check_alive import (
     _ip24,
     _log_reason,
     alive_line,
+    auth_headers,
     check_items,
     exit_label,
     is_mobile,
@@ -19,6 +20,17 @@ from scripts.check_alive import (
     pool_url,
     retry_key,
 )
+
+
+class AuthHeaderTests(unittest.TestCase):
+    """Служебный токен должен уходить заголовком, а не в query string."""
+
+    def test_token_is_bearer_header(self):
+        self.assertEqual(auth_headers("secret"), {"Authorization": "Bearer secret"})
+
+    def test_token_not_in_url(self):
+        headers = auth_headers("secret")
+        self.assertNotIn("secret", " ".join(headers.keys()))
 
 
 class WsHostHeaderTests(unittest.TestCase):

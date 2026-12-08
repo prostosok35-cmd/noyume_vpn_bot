@@ -47,6 +47,11 @@ from app.checker import (  # noqa: E402
 )
 from app.parser import iter_config_uris, parse_uri  # noqa: E402
 
+
+def auth_headers(token: str) -> dict[str, str]:
+    """Служебный токен — только в заголовке, не в query string."""
+    return {"Authorization": "Bearer " + token}
+
 # Те же источники, что в cloudflare/worker.js: список подписки потом собирает воркер.
 IGARECK = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/"
 WHITELIST_SOURCES = (
@@ -428,7 +433,7 @@ async def fetch_pool(
             async with aiohttp.ClientSession(
                 timeout=timeout, connector=site_connector(), proxy=control_proxy()
             ) as session:
-                async with session.get(target, headers={"x-alive-token": token}) as response:
+                async with session.get(target, headers=auth_headers(token)) as response:
                     if response.status != 200:
                         print(f"пул: HTTP {response.status}, собираем с нуля")
                         return [], [], False
@@ -858,7 +863,7 @@ async def site_reachable(url: str, token: str, total: float = 25) -> bool:
         async with aiohttp.ClientSession(
             timeout=timeout, connector=site_connector(), proxy=control_proxy()
         ) as session:
-            async with session.get(url, headers={"x-alive-token": token}) as response:
+            async with session.get(url, headers=auth_headers(token)) as response:
                 await response.read()
                 return response.status == 200
     except Exception:  # noqa: BLE001 — это проверка доступности
@@ -955,7 +960,7 @@ async def fetch_site_candidates(
     if not url or not token:
         return []
     try:
-        async with session.get(url, headers={"x-alive-token": token}) as response:
+        async with session.get(url, headers=auth_headers(token)) as response:
             if response.status != 200:
                 print(f"кандидаты с сайта: HTTP {response.status}")
                 return []
@@ -1285,7 +1290,7 @@ async def post_json(
                 timeout=timeout, connector=site_connector(), proxy=control_proxy()
             ) as session:
                 async with session.post(
-                    url, json=payload, headers={"x-alive-token": token}
+                    url, json=payload, headers=auth_headers(token)
                 ) as response:
                     body = await response.text()
                     print(f"{label}: HTTP {response.status} {body[:200]}")
@@ -1450,7 +1455,7 @@ async def diag_site(url: str, token: str) -> int:
         async with aiohttp.ClientSession(
             timeout=timeout, connector=site_connector(), proxy=proxy
         ) as session:
-            async with session.get(url, headers={"x-alive-token": token}) as response:
+            async with session.get(url, headers=auth_headers(token)) as response:
                 status = response.status
                 body = await response.text()
             print(f"GET /alive по IPv4: HTTP {status} {body[:160]}")
@@ -1465,7 +1470,7 @@ async def diag_site(url: str, token: str) -> int:
             # Кандидаты — вторая половина той же связи: без них проверять нечего,
             # и прогон закончится «живых нет», хотя сеть и сайт в порядке.
             async with session.get(
-                candidates_url(url), headers={"x-alive-token": token}
+                candidates_url(url), headers=auth_headers(token)
             ) as response:
                 c_status = response.status
                 data = await response.json(content_type=None)
@@ -2414,6 +2419,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
         # "phone" — прогон с телефона (см. scripts/termux_check.sh): воркер тогда
         # не даёт Actions перетереть пул зарубежными проверками.
         "origin": args.origin,
+        # Время проверки, а не доставки: воркер покажет возраст и не даст
+        # запоздавшему ретраю перетереть более свежий пул.
+        "ts": int(time.time()),
     }
     print(
         f"итог: проверено {checked} за {int(time.monotonic() - started)} с, "

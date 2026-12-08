@@ -17,11 +17,13 @@ const LEGACY_SUB_TOKEN = "0f2919d375bc7bbb5d27d9b6";
 // ничего не публикуется в открытые файлы. Токен — секрет сайта ALIVE_TOKEN
 // (Sites → Secrets); в репозитории он живёт тем же секретом (GitHub → Settings
 // → Secrets and variables → Actions → ALIVE_TOKEN) для check-alive.yml.
-// Если Actions молчит дольше этого срока — собираем список из источников, как раньше.
-// Проверенный Actions список живёт 3 суток. Даже подуставший проверенный пул
-// лучше свалки непроверенных конфигов: задержка или отказ Actions не должны
-// подменять рабочие серверы случайными. Сборка «на глаз» — только если данных нет.
-const ALIVE_TTL_HOURS = 72;
+// Возраст пула оцениваем градацией, а не «жив/пусто»: Actions ходит раз в
+// 2 часа (плюс dispatch воркера). До 2 интервалов — живой, до 6 — устаревший
+// (показываем «последняя проверка N ч назад»), дальше — неизвестный: не
+// выдаём его как рабочий, но и не удаляем из D1.
+const ALIVE_CHECK_INTERVAL_HOURS = 2;
+const ALIVE_STALE_HOURS = ALIVE_CHECK_INTERVAL_HOURS * 2;
+const ALIVE_UNKNOWN_HOURS = ALIVE_CHECK_INTERVAL_HOURS * 6;
 const PROFILE_TITLE = "Noyume VPN";
 // Кнопка поддержки в карточке подписки (Happ/Incy): ссылка на Telegram
 // показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
@@ -215,6 +217,17 @@ function aliveToken(env) {
   return (env && env.ALIVE_TOKEN) || "";
 }
 
+/** Токен служебных запросов: Authorization: Bearer (старый X-Alive-Token ещё принимаем). */
+function isAliveRequest(request, env) {
+  const expected = aliveToken(env);
+  if (!expected) return false;
+  const auth = request.headers.get("Authorization") || "";
+  const m = auth.match(/^Bearer\s+(.+)$/i);
+  if (m && m[1] === expected) return true;
+  // Совместимость с уже установленными Termux/старыми скриптами.
+  return request.headers.get("x-alive-token") === expected;
+}
+
 // Внешний запуск проверки конфигов. С конца октября 2026 GitHub массово
 // теряет события schedule (0 запусков при правильном cron), поэтому воркер
 // сам дёргает workflow_dispatch, когда пул устарел. Нужен секрет сайта
@@ -224,6 +237,11 @@ const GH_REPO = "noyume_vpn_bot";
 const GH_WORKFLOW = "check-alive.yml";
 const GH_REF = "main";
 const REFRESH_EVERY_MS = 50 * 60 * 1000;
+// Actions по расписанию ходит раз в 2 часа. Если heartbeat нет дольше двух
+// интервалов — значит проверки замолчали, даже если сайт ещё отвечает старым пулом.
+const HEARTBEAT_INTERVAL_MIN = 120;
+const HEARTBEAT_STALE_MS = 2 * HEARTBEAT_INTERVAL_MIN * 60 * 1000;
+const ALERT_EVERY_MS = 3 * 60 * 60 * 1000;
 
 let lastDispatchAttempt = 0;
 
@@ -240,6 +258,10 @@ async function dispatchCheck(env, force) {
       const row = await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind("dispatch_at").first();
       if (row && now - Number(row.v) < REFRESH_EVERY_MS) return { ok: true, skipped: true };
     }
+    // Даже force не должен позволять одному пользователю жечь минуты Actions:
+    // не больше 6 запусков в час на весь воркер.
+    const rl = await rateLimit(env, "dispatch", 6, 3600 * 1000);
+    if (!rl.ok) return { ok: true, skipped: true, reason: "rate limit", count: rl.count };
     lastDispatchAttempt = now;
     // Отметку ставим до запроса: параллельные изоляты не запустят десяток прогонов.
     await env.DB.prepare(
@@ -271,8 +293,16 @@ async function dispatchCheck(env, force) {
         detail = "";
       }
     }
+    await metaSet(env, "dispatch_status", String(res.status));
+    await metaSet(env, "dispatch_error", res.status === 204 ? "" : detail || "");
     return { ok: res.status === 204, status: res.status, detail: detail || undefined };
   } catch (e) {
+    try {
+      await metaSet(env, "dispatch_status", "network");
+      await metaSet(env, "dispatch_error", String((e && e.message) || e).slice(0, 200));
+    } catch (ignored) {
+      /* нечего записывать */
+    }
     return { ok: false, reason: "network" };
   }
 }
@@ -286,6 +316,102 @@ async function tableAge(env, table) {
   } catch (e) {
     return null;
   }
+}
+
+/** Кому слать алерт: владельцу первого ключа в D1 или ALERT_CHAT_ID. */
+async function alertAdmin(env, text) {
+  await ensureSubs(env);
+  let chat = "";
+  try {
+    const row = await env.DB.prepare(
+      "SELECT owner FROM subs WHERE owner LIKE 'tg:%' ORDER BY created_at LIMIT 1"
+    ).first();
+    if (row && row.owner) chat = String(row.owner).slice(3);
+  } catch (e) {
+    chat = "";
+  }
+  if (!chat && env && env.ALERT_CHAT_ID) chat = String(env.ALERT_CHAT_ID);
+  if (!chat) return { ok: false, reason: "no admin" };
+  const res = await tgApi(env, "sendMessage", {
+    chat_id: chat,
+    text: text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  });
+  return {
+    ok: Boolean(res && res.ok),
+    detail: res && res.description ? String(res.description).slice(0, 120) : undefined,
+  };
+}
+
+/**
+ * Deadman's switch: проверяет, не замолчал ли Actions, и шлёт алерт админу.
+ * dry=1 — только посчитать состояние, без Telegram (для проверки).
+ */
+async function monitor(env, dry) {
+  if (!env || !env.DB) return { ok: false, reason: "no db" };
+  await ensureSubs(env);
+  const now = Date.now();
+  const hbTs = Number(await metaGet(env, "heartbeat_ts")) || 0;
+  const hbAge = hbTs ? now - hbTs : 0;
+  const hbOk = String((await metaGet(env, "heartbeat_ok")) || "") === "1";
+  const dispatchStatus = await metaGet(env, "dispatch_status");
+  const dispatchError = await metaGet(env, "dispatch_error");
+  let reason = "";
+  // Просроченный/отозванный GH-токен важнее возраста пула: dispatch уже
+  // не работает, и без отдельной ветки это всплыло бы только через 4 часа.
+  if (dispatchStatus === "401" || dispatchStatus === "403") {
+    reason =
+      "dispatch Actions отвечает " +
+      dispatchStatus +
+      (dispatchError ? ": " + dispatchError : "");
+  } else if (!hbTs) {
+    // После деплоя первый heartbeat придёт только со следующим прогоном
+    // Actions. Не паникуем, пока пул ещё свежий; через 4 часа — алерт.
+    const autoAge = Date.now() - (Number(await tableAge(env, "alive")) || 0);
+    if (autoAge < HEARTBEAT_STALE_MS) {
+      return {
+        ok: true,
+        waiting: true,
+        heartbeat_age_min: null,
+        dispatch_status: dispatchStatus || undefined,
+      };
+    }
+    reason = "heartbeat ещё не приходил";
+  } else if (hbAge > HEARTBEAT_STALE_MS) {
+    reason =
+      "Actions молчит " +
+      Math.round(hbAge / 3600000) +
+      " ч (последний heartbeat " +
+      new Date(hbTs).toISOString() +
+      ")";
+  } else if (!hbOk) {
+    reason = "последний прогон Actions завершился ошибкой";
+  }
+  const state = {
+    ok: !reason,
+    reason: reason || undefined,
+    heartbeat_age_min: hbTs ? Math.round(hbAge / 60000) : null,
+    heartbeat_ok: hbOk,
+    dispatch_status: dispatchStatus || undefined,
+  };
+  if (!reason) return state;
+  if (dry) return { ...state, alerted: false, dry: true };
+  const lastAlert = Number(await metaGet(env, "alert_at")) || 0;
+  if (now - lastAlert < ALERT_EVERY_MS) {
+    return { ...state, alerted: false, throttled: true };
+  }
+  const text =
+    "<b>Noyume VPN: проверка Actions</b>\n" +
+    escapeHtml(reason) +
+    "\n\nПодписка работает на прошлом пуле. Проверьте GitHub Actions и GH_DISPATCH_TOKEN.";
+  const sent = await alertAdmin(env, text);
+  if (sent.ok) await metaSet(env, "alert_at", String(now));
+  return {
+    ...state,
+    alerted: sent.ok,
+    alert_error: sent.ok ? undefined : sent.reason || sent.detail,
+  };
 }
 
 /** Пул старше 50 минут — запускаем проверку в фоне, ответ не задерживаем. */
@@ -410,20 +536,76 @@ let schemaReady = false;
 
 async function ensureSubs(env) {
   if (schemaReady) return;
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS subs (token TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER)"
-  ).run();
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS devices (telegram_id TEXT NOT NULL, device TEXT NOT NULL, token TEXT NOT NULL, label TEXT, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (telegram_id, device))"
-  ).run();
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS slots (charge_id TEXT PRIMARY KEY, telegram_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, stars INTEGER NOT NULL)"
-  ).run();
-  await env.DB.prepare(
-    "CREATE INDEX IF NOT EXISTS slots_tg ON slots (telegram_id, expires_at)"
-  ).run();
-  await env.DB.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)").run();
+  // Один batch вместо пяти последовательных DDL: D1 на бесплатном плане
+  // чувствителен к числу обращений, а схема создаётся один раз на изолят.
+  const ddl = [
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS subs (token TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, last_seen INTEGER)"
+    ),
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS devices (telegram_id TEXT NOT NULL, device TEXT NOT NULL, token TEXT NOT NULL, label TEXT, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (telegram_id, device))"
+    ),
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS slots (charge_id TEXT PRIMARY KEY, telegram_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, stars INTEGER NOT NULL)"
+    ),
+    env.DB.prepare(
+      "CREATE INDEX IF NOT EXISTS slots_tg ON slots (telegram_id, expires_at)"
+    ),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS rate_limit (key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL)"
+    ),
+  ];
+  try {
+    await env.DB.batch(ddl);
+  } catch (e) {
+    // Если batch в этом окружении не поддержан — не оставляем сайт без схемы.
+    for (const statement of ddl) await statement.run();
+  }
   schemaReady = true;
+}
+
+/** Чтение/запись служебных отметок в meta. */
+async function metaGet(env, key) {
+  try {
+    const row = await env.DB.prepare("SELECT v FROM meta WHERE k = ?").bind(key).first();
+    return row && row.v !== undefined ? String(row.v) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+async function metaSet(env, key, value) {
+  try {
+    await env.DB.prepare(
+      "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+    )
+      .bind(key, String(value))
+      .run();
+  } catch (e) {
+    /* D1 недоступен — монитор просто не увидит отметку */
+  }
+}
+
+/** Fixed-window лимит в D1: переживает изолят и ретраи. */
+async function rateLimit(env, key, limit, windowMs) {
+  const now = Date.now();
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  await env.DB.prepare(
+    "INSERT INTO rate_limit (key, window_start, count) VALUES (?, ?, 1) " +
+      "ON CONFLICT(key) DO UPDATE SET " +
+      "count = CASE WHEN window_start = excluded.window_start THEN count + 1 ELSE 1 END, " +
+      "window_start = excluded.window_start"
+  )
+    .bind(key, windowStart)
+    .run();
+  const row = await env.DB.prepare(
+    "SELECT window_start, count FROM rate_limit WHERE key = ?"
+  )
+    .bind(key)
+    .first();
+  const count = row && Number(row.window_start) === windowStart ? Number(row.count) || 0 : 1;
+  return { ok: count <= limit, count: count };
 }
 
 /** Личный ключ владельца: создаётся один раз и больше не меняется. */
@@ -1589,6 +1771,44 @@ async function collect() {
   return relabel(white.concat(regular));
 }
 
+/** Возраст проверки: «5 мин назад», «2 ч назад», «3 дн назад». */
+function ageLabel(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "нет данных";
+  const min = Math.floor(ms / 60000);
+  if (min < 2) return "только что";
+  if (min < 60) return min + " мин назад";
+  const hours = Math.floor(min / 60);
+  if (hours < 48) return hours + " ч назад";
+  return Math.floor(hours / 24) + " дн назад";
+}
+
+/** alive — свежий, stale — пора обновлять, unknown — нельзя считать рабочим. */
+function freshState(updatedAt) {
+  const ts = Number(updatedAt) || 0;
+  if (!ts) return "unknown";
+  const age = Date.now() - ts;
+  if (age > ALIVE_UNKNOWN_HOURS * 3600 * 1000) return "unknown";
+  if (age > ALIVE_STALE_HOURS * 3600 * 1000) return "stale";
+  return "alive";
+}
+
+/** Заголовок группы с возрастом последней проверки. */
+function groupTitle(group, checkedAt) {
+  const base = GROUP_TITLES[group] || group;
+  const ts = Number(checkedAt) || 0;
+  const state = freshState(ts);
+  const age = ageLabel(ts ? Date.now() - ts : 0);
+  const tail =
+    state === "alive"
+      ? "проверено " + age
+      : state === "stale"
+        ? "последняя проверка " + age
+        : ts
+          ? "последняя попытка " + age
+          : "нет данных";
+  return base.replace(/ ═══$/, " · " + tail + " ═══");
+}
+
 /** Пул из одной таблицы: alive — проверено в Actions, alive_phone — с телефона. */
 async function readAliveTable(env, table) {
   let row;
@@ -1601,7 +1821,8 @@ async function readAliveTable(env, table) {
     return null;
   }
   if (!row || !row.data) return null;
-  if (Date.now() - Number(row.updated_at) > ALIVE_TTL_HOURS * 3600 * 1000) return null;
+  const updatedAt = Number(row.updated_at) || 0;
+  const state = freshState(updatedAt);
   let data;
   try {
     data = JSON.parse(row.data);
@@ -1613,6 +1834,8 @@ async function readAliveTable(env, table) {
     const item = endpointOf(uri);
     if (item) {
       item.group = "white";
+      item.checked_at = updatedAt;
+      item.state = state;
       items.push(item);
     }
   }
@@ -1620,6 +1843,8 @@ async function readAliveTable(env, table) {
     const item = endpointOf(uri);
     if (item) {
       item.group = "regular";
+      item.checked_at = updatedAt;
+      item.state = state;
       items.push(item);
     }
   }
@@ -1635,8 +1860,9 @@ async function readAliveTable(env, table) {
   const chosen = mobile.length >= MOBILE_MIN ? mobile : mobile.concat(fallback);
   return {
     items: chosen,
-    updated_at: Number(row.updated_at),
+    updated_at: updatedAt,
     checked: Number(row.checked) || 0,
+    state: state,
   };
 }
 
@@ -1644,6 +1870,11 @@ async function readAliveTable(env, table) {
  * Общий пул для подписки: сначала проверенные через сеть оператора (телефон),
  * потом — проверенные в GitHub Actions. Один host:port — одна запись.
  * Два списка не перетирают друг друга: они лежат в разных таблицах.
+ *
+ * Живые/устаревшие записи идут в своих группах с возрастом проверки;
+ * неизвестные (старше 6 интервалов) уходят в отдельную группу «НЕ ПРОВЕРЕНО»
+ * в конце. Их не удаляем: старый пул может ожить, а другой сети он может
+ * подойти. Но и не выдаём за только что проверенный.
  */
 async function readAlive(env) {
   if (!env || !env.DB) return null;
@@ -1651,33 +1882,45 @@ async function readAlive(env) {
     const phone = await readAliveTable(env, "alive_phone");
     const auto = await readAliveTable(env, "alive");
     const seen = new Set();
-    const items = [];
-    if (phone) {
-      for (const item of phone.items) {
-        const key = (item.host + ":" + item.port).toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        item.group = "phone";
-        items.push(item);
+    const working = [];
+    const unknown = [];
+    const sources = [];
+    if (phone) sources.push({ data: phone, phone: true });
+    if (auto) sources.push({ data: auto, phone: false });
+
+    const add = (item, source) => {
+      const key = (item.host + ":" + item.port).toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      item.group = source.data.state === "unknown" ? "unknown" : source.phone ? "phone" : item.group;
+      item.checked_at = source.data.updated_at;
+      item.state = source.data.state;
+      (item.group === "unknown" ? unknown : working).push(item);
+    };
+
+    // Сначала живые/устаревшие: при совпадении host:port они важнее неизвестных.
+    for (const source of sources) {
+      if (source.data.state === "unknown") continue;
+      for (const item of source.data.items) {
+        if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
+        add(item, source);
       }
     }
-    if (auto) {
-      for (const item of auto.items) {
-        // Российский сервер в группе «обычные» бесполезен: через него не
-        // открыть заблокированные сайты. А вот белый список (обход по SNI)
-        // как раз часто стоит на российских адресах — его не трогаем.
-        if (item.group === "regular" && isRussianItem(item)) continue;
-        const key = (item.host + ":" + item.port).toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        items.push(item);
+    for (const source of sources) {
+      if (source.data.state !== "unknown") continue;
+      for (const item of source.data.items) {
+        if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
+        add(item, source);
       }
     }
+
+    const items = working.concat(unknown);
     if (!items.length) return null;
     return {
       items: relabel(items),
       updated_at: Math.max(phone ? phone.updated_at : 0, auto ? auto.updated_at : 0),
       checked: (phone ? phone.checked : 0) + (auto ? auto.checked : 0),
+      state: working.length ? "checked" : "unknown",
     };
   } catch (e) {
     return null;
@@ -1718,18 +1961,22 @@ async function readAlivePool(env) {
   }
 }
 
-async function saveAlive(env, data, checked, table) {
+async function saveAlive(env, data, checked, table, ts) {
   if (!env || !env.DB) return false;
   const name = table === "alive_phone" ? "alive_phone" : "alive";
+  const updatedAt =
+    Math.max(0, Math.min(Date.now() + 5 * 60 * 1000, Number(ts) || Date.now()));
   try {
     await env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS " + name + " (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0)"
     ).run();
+    // WHERE не даёт запоздавшему ретраю старого прогона перетереть новый пул.
     await env.DB.prepare(
       "INSERT INTO " + name + " (id, data, updated_at, checked) VALUES (1, ?, ?, ?) " +
-        "ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, checked = excluded.checked"
+        "ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, checked = excluded.checked " +
+        "WHERE excluded.updated_at >= " + name + ".updated_at"
     )
-      .bind(JSON.stringify(data), Date.now(), checked)
+      .bind(JSON.stringify(data), updatedAt, checked)
       .run();
     return true;
   } catch (e) {
@@ -1758,7 +2005,14 @@ async function servers(base, env) {
     return { items: alive.items, checked: alive.checked, updated_at: alive.updated_at };
   }
   const items = await serversFromSources(base);
-  return { items: items, checked: 0, updated_at: Date.now() };
+  // Ни одной таблицы ещё нет: это первый запуск. Конфиги не проверены —
+  // не выдаём их как рабочие. Отдельная группа «НЕ ПРОВЕРЕНО» без timestamp.
+  for (const item of items) {
+    item.group = "unknown";
+    item.checked_at = 0;
+    item.state = "unknown";
+  }
+  return { items: items, checked: 0, updated_at: 0 };
 }
 
 async function serversFromSources(base) {
@@ -1790,9 +2044,10 @@ async function serversFromSources(base) {
 }
 
 const GROUP_TITLES = {
-  phone: "═══ ПРОВЕРЕНО ЧЕРЕЗ НАШУ СЕТЬ ═══",
+  phone: "═══ ПРОВЕРЕНО НА МОБИЛЬНОЙ СЕТИ ═══",
   white: "═══ МОБИЛЬНЫЕ · БЕЛЫЙ СПИСОК ═══",
   regular: "═══ ОБЫЧНЫЕ СЕРВЕРА ═══",
+  unknown: "═══ НЕ ПРОВЕРЕНО ═══",
 };
 
 function buildSubscription(items) {
@@ -1808,7 +2063,9 @@ function buildSubscription(items) {
   for (const item of items) {
     if (item.group && item.group !== group) {
       group = item.group;
-      lines.push(separator(GROUP_TITLES[group] || group));
+      // Возраст проверки виден прямо в заголовке группы: пользователь не
+      // должен думать, что старый конфиг проверен только что.
+      lines.push(separator(groupTitle(group, item.checked_at)));
     }
     lines.push(item.uri);
   }
@@ -1859,8 +2116,9 @@ async function payload(request, base, env) {
     interval_min: UPDATE_INTERVAL_MIN,
     stats: {
       alive: items.length,
+      unknown: items.filter((item) => item.group === "unknown").length,
       checked: pool.checked,
-      updated_at: new Date(pool.updated_at).toISOString(),
+      updated_at: pool.updated_at ? new Date(pool.updated_at).toISOString() : "",
     },
     servers: items.map((item) => ({
       name: item.name,
@@ -2080,7 +2338,7 @@ export default {
     // Разовая установка webhook без токена на руках: секреты остаются в Worker.
     // GET — состояние (getWebhookInfo), POST — переустановить с оплатой звёздами.
     if (path === "/tg/setup") {
-      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
+      if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
       if (request.method === "GET") return json((await tgApi(env, "getWebhookInfo", {})) || { ok: false });
       if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
       const secret = (env && env.TG_WEBHOOK_SECRET) || "";
@@ -2096,11 +2354,42 @@ export default {
 
     if (path === "/healthz" || path === "/health") return json({ ok: true, mode: "cloudflare" });
 
-    // Ручной/внешний триггер проверки: GET или POST с x-alive-token.
-    // force=1 — не ждать, пока пул состарится.
+    // Ручной/внешний триггер проверки: GET или POST с Authorization: Bearer.
+    // force=1 — не ждать, пока пул состарится (но часовой лимит всё равно есть).
     if (path === "/cron/check") {
-      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
+      if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
       return json(await dispatchCheck(env, url.searchParams.get("force") === "1"));
+    }
+
+    // Heartbeat из GitHub Actions: «я жив, последний прогон такой-то».
+    if (path === "/heartbeat") {
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
+      await ensureSubs(env);
+      const parsed = await readJsonLimited(request, 8 * 1024);
+      if (parsed.tooLarge) return json({ error: "too large" }, 413);
+      if (parsed.bad) return json({ error: "bad json" }, 400);
+      const data = parsed.data || {};
+      let ts = Number(data.ts) || Date.now();
+      if (ts < 1e12) ts *= 1000;
+      ts = Math.max(0, Math.min(Date.now() + 5 * 60 * 1000, ts));
+      const prev = Number(await metaGet(env, "heartbeat_ts")) || 0;
+      // Запоздавший heartbeat старого прогона не должен «омолаживать» статус.
+      if (prev && ts < prev) return json({ ok: true, ignored: true, reason: "older heartbeat" });
+      const runId = String(data.run_id || "").slice(0, 80);
+      const ok = data.ok === true || data.ok === "true" || data.ok === 1;
+      await metaSet(env, "heartbeat_ts", String(ts));
+      await metaSet(env, "heartbeat_run", runId);
+      await metaSet(env, "heartbeat_ok", ok ? "1" : "0");
+      return json({ ok: true, ts: ts, run_id: runId, heartbeat_ok: ok });
+    }
+
+    // Deadman's switch: cron/внешний монитор дёргает этот endpoint.
+    // dry=1 — посчитать, но не отправлять Telegram (для проверки).
+    if (path === "/monitor") {
+      if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
+      const result = await monitor(env, url.searchParams.get("dry") === "1");
+      return json(result, result.ok ? 200 : 503);
     }
 
     if (path === "/api/subscription") {
@@ -2142,7 +2431,7 @@ export default {
       if (request.method === "GET") {
         // С токеном отдаём сам пул: по нему Actions перепроверяет старые серверы,
         // прежде чем добирать новые (так список не прыгает).
-        if (request.headers.get("x-alive-token") === aliveToken(env)) {
+        if (isAliveRequest(request, env)) {
           // ?pool=phone — только пул с телефона: Actions перепроверяет свой
           // пул сам, и телефону незачем тратить на него половину прогона.
           if (url.searchParams.get("pool") === "phone") {
@@ -2172,7 +2461,7 @@ export default {
             : { ok: false, reason: "нет свежего проверенного списка" }
         );
       }
-      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
+      if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
       if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
       const parsed = await readJsonLimited(request, 2 * 1024 * 1024);
       if (parsed.tooLarge) return json({ error: "too large" }, 413);
@@ -2190,6 +2479,11 @@ export default {
         );
       }
       const origin = String(data.origin || "");
+      // Время проверки, а не время доставки: запоздавший ретрай не должен
+      // выглядеть свежее, чем есть, и не должен перетереть новый пул.
+      let ts = Number(data.ts) || Date.now();
+      if (ts < 1e12) ts *= 1000;
+      ts = Math.max(0, Math.min(Date.now() + 5 * 60 * 1000, ts));
       let white = sanitizeServers(data.white, 600);
       let regular = sanitizeServers(data.regular, 600);
       // Actions присылает и белые списки (обход белых/чёрных списков РКН), и
@@ -2212,9 +2506,9 @@ export default {
       // Пул с телефона (Termux) лежит отдельно от пула Actions: они не
       // перетирают друг друга, а склеиваются в подписке (телефонные первыми).
       const table = origin === "phone" ? "alive_phone" : "alive";
-      const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0, table);
+      const saved = await saveAlive(env, { white, regular }, Number(data.checked) || 0, table, ts);
       return json(
-        saved ? { ok: true, white: white.length, regular: regular.length } : { error: "storage unavailable" },
+        saved ? { ok: true, white: white.length, regular: regular.length, ts: ts } : { error: "storage unavailable" },
         saved ? 200 : 503
       );
     }
@@ -2223,7 +2517,7 @@ export default {
     // недоступен, а этот домен открыт. Отдаём только проверяющему — token.
     if (path === "/candidates") {
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
-      if (request.headers.get("x-alive-token") !== aliveToken(env)) return json({ error: "forbidden" }, 403);
+      if (!isAliveRequest(request, env)) return json({ error: "forbidden" }, 403);
       const body = await candidatePayload(ctx);
       return new Response(body, {
         headers: {
@@ -2297,4 +2591,14 @@ export default {
 
     return new Response("not found", { status: 404, headers: { "Content-Type": "text/plain", ...BASE_HEADERS } });
   },
+
+  // Cloudflare Cron Trigger (если включён) или ручной вызов: deadman's switch.
+  async scheduled(event, env, ctx) {
+    const task = monitor(env, false);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(task);
+    else await task;
+  },
 };
+
+// Для проверки свежести из Node; на работу Worker не влияет.
+export { ageLabel, freshState, groupTitle };
