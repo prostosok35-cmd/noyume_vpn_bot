@@ -6,6 +6,7 @@ import tempfile
 import urllib.parse
 
 from app.checker import EGRESS_SOURCES, _egress_code, _trace_fields
+from app.parser import parse_uri
 from scripts.check_alive import (
     _ip24,
     _log_reason,
@@ -18,6 +19,41 @@ from scripts.check_alive import (
     pool_url,
     retry_key,
 )
+
+
+class WsHostHeaderTests(unittest.TestCase):
+    """WS без host должен получать Host = SNI, иначе белый шлюз отдаёт 502."""
+
+    def test_missing_host_uses_sni(self):
+        item = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@185.178.208.140:443"
+            "?security=tls&type=ws&sni=cubeland.top&path=%2Fapi%2Fv2%2Fclient%2Fsession"
+            "%2Fconnect&fp=firefox&alpn=http%2F1.1#test"
+        )
+        self.assertIsNotNone(item)
+        self.assertEqual(
+            item["outbound"]["transport"]["headers"]["Host"], "cubeland.top"
+        )
+
+    def test_explicit_host_wins(self):
+        item = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@api.example.com:443"
+            "?security=tls&type=ws&sni=front.example.com&host=api.example.com"
+            "&path=%2Fsession#test"
+        )
+        self.assertIsNotNone(item)
+        self.assertEqual(
+            item["outbound"]["transport"]["headers"]["Host"], "api.example.com"
+        )
+
+    def test_raw_is_plain_tcp(self):
+        item = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@46.243.235.0:443"
+            "?security=reality&type=raw&sni=api-maps.yandex.ru&pbk=test&sid=01"
+            "&flow=xtls-rprx-vision#test"
+        )
+        self.assertIsNotNone(item)
+        self.assertNotIn("transport", item["outbound"])
 
 
 class MobileProtocolFilterTests(unittest.TestCase):

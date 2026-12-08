@@ -73,6 +73,12 @@ WHITELIST_SOURCES = (
     # Подписка под белые списки, пересобирается каждый час: свежие адреса
     # появляются быстрее, чем в статических сборниках.
     "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
+    # Большие белые сборники: в них есть другие адреса из сетей 82.202.*
+    # (Lime: 82.202.179.107, Aetris: 82.202.181.16) и запас белых узлов.
+    "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/vpn-lte/WHITELIST-ALL.txt",
+    "https://raw.githubusercontent.com/LimeHi/LimeVPN/main/whitelist.txt",
+    "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
+    "https://raw.githubusercontent.com/kort0881/vpn-checker-backend/main/checked/RU_Best/ru_white_all_WHITE.txt",
 )
 REGULAR_SOURCES = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",

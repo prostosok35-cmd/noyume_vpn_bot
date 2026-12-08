@@ -276,7 +276,7 @@ run_once() {
   # Сетевой фильтр на телефоне — самый деликатный шаг: 64 одновременных
   # TCP-рукопожатия на мобильном канале дают потери, и живой адрес отсекается
   # по таймауту ещё до sing-box (было 4 проходимых из 120, хотя те же конфиги
-  # работают в Happ). 24 соединения и 8 с на адрес: медленнее, зато честно.
+  # работают в Happ). 12 соединений и 8 с на адрес: медленнее, зато честно.
   # --skip-foreign: зарубежные серверы с этой сети не открываются (TCP 443
   # закрыт), поэтому их перепроверка — это сотня гарантированных 502 и десять
   # минут ожидания. Их пул собирает Actions, телефон в него не лезет.
@@ -291,11 +291,11 @@ run_once() {
     --concurrency 6 \
     --timeout 12 \
     --retry-fresh 1 \
-    --prefilter-concurrency 24 \
+    --prefilter-concurrency 12 \
     --prefilter-timeout 8 \
     --prefilter-retry 4 \
     --prefilter-retry-timeout 6 \
-    --prefilter-retry-max 80 \
+    --prefilter-retry-max 300 \
     --pool-prefilter off \
     --pool-scope phone \
     --tls-variant "${TLS_VARIANT:-}" \

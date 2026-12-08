@@ -105,7 +105,12 @@ def _vless(parts, query: dict[str, list[str]]) -> dict[str, Any] | None:
     tls = _tls_from_query(query, parts.hostname)
     if tls:
         outbound["tls"] = tls
-    transport = _transport_from_query(query)
+    # WS без параметра host раньше уходил с Host = IP сервера и получал 502
+    # от белого шлюза, хотя тот же адрес с Host = SNI работает. SNI — это и
+    # есть домен, который просит сервер; для WS без TLS остаётся имя/IP узла.
+    transport = _transport_from_query(
+        query, _q(query, "sni") or _q(query, "peer") or parts.hostname
+    )
     if transport is UNSUPPORTED_TRANSPORT:
         return None
     if transport:
