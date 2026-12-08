@@ -160,22 +160,47 @@ async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
 
 
 async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> bool:
-    """Дешёвая проверка: отвечает ли host:port вообще."""
+    """Дешёвая проверка: отвечает ли host:port вообще.
+
+    Сначала явно IPv4, потом IPv6. На мобильной сети у имени часто есть и AAAA,
+    и A, но IPv6 не ходит: `open_connection(host, …)` берёт первый адрес из DNS,
+    висит на нём весь таймаут и до рабочего IPv4 не доходит. Поэтому адреса
+    резолвим сами и соединяемся уже с IP, в пределах общего таймаута.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + timeout
     async with sem:
-        writer = None
-        try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
-            _ = reader
-            return True
-        except (OSError, asyncio.TimeoutError):
-            return False
-        finally:
-            if writer is not None:
-                writer.close()
+        for family in (socket.AF_INET, socket.AF_INET6):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                break
+            try:
+                infos = await asyncio.wait_for(
+                    loop.getaddrinfo(host, port, family=family, type=socket.SOCK_STREAM),
+                    timeout=remaining,
+                )
+            except (OSError, asyncio.TimeoutError):
+                continue
+            for info in infos[:2]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.2:
+                    break
+                writer = None
                 try:
-                    await writer.wait_closed()
+                    _reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(info[4][0], port), timeout=remaining
+                    )
+                    return True
                 except (OSError, asyncio.TimeoutError):
-                    pass
+                    continue
+                finally:
+                    if writer is not None:
+                        writer.close()
+                        try:
+                            await writer.wait_closed()
+                        except (OSError, asyncio.TimeoutError):
+                            pass
+        return False
 
 
 # Адреса, которые с мобильной сети РФ не открываются по-настоящему: DPI
@@ -1637,7 +1662,9 @@ async def diag_why(url: str, token: str, args: argparse.Namespace) -> int:
     return 0
 
 
-async def direct_gate(items: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+async def direct_gate(
+    items: list[dict[str, Any]], concurrency: int = 32, timeout: float = 5.0
+) -> list[dict[str, Any]] | None:
     """Какие адреса пула сеть реально пропускает: None — нет прямого выхода.
 
     Сайт, кандидаты и отправка идут через прокси VPN-клиента, а проверка
@@ -1668,7 +1695,10 @@ async def direct_gate(items: list[dict[str, Any]]) -> list[dict[str, Any]] | Non
         return None
     if not items:
         return []
-    reachable = await prefilter(items, 32, 5.0, "пул: прямой путь")
+    # Настройки — из обёртки, а не зашитые: раньше здесь стояли 32×5 с, и на
+    # телефоне пул проверялся жёстче кандидатов — живые адреса отсекались по
+    # таймауту, хотя поодиночке проходили (TCP и TLS за 156–336 мс).
+    reachable = await prefilter(items, concurrency, timeout, "пул: прямой путь")
     if not reachable:
         print(
             "из пула ни один адрес не открывается — оператор пропускает только\n"
@@ -1937,7 +1967,9 @@ async def _run_inner(args: argparse.Namespace) -> int:
             for item in pool_items + pool_regular_items
         }
         # Прежде чем тратить бюджет: до каких адресов пула есть прямой путь.
-        reachable_pool = await direct_gate(pool_items)
+        reachable_pool = await direct_gate(
+            pool_items, args.prefilter_concurrency, args.prefilter_timeout
+        )
         if reachable_pool is None:
             return 3
         pool_items = reachable_pool
