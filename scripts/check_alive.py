@@ -347,6 +347,12 @@ async def prefilter(
     alive = [item for item, ok in zip(items, flags) if ok]
     second = f" (+{recovered} со второй попытки)" if recovered else ""
     print(f"{label}: сетевой фильтр {len(alive)} из {len(items)}{second}")
+    # Когда проходят единицы, полезно видеть какие: по этим адресам можно
+    # сразу сравнить с тем, что сейчас работает в VPN-клиенте, и понять,
+    # режет ли сеть новые соединения или ошибка в проверке.
+    if alive and len(alive) <= 12:
+        shown = ", ".join(f"{item['host']}:{item['port']}" for item in alive[:12])
+        print(f"  проходят: {shown}")
     return alive
 
 
