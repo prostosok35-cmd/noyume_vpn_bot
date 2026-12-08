@@ -1286,8 +1286,21 @@ function b64decode(text) {
   return atob(s);
 }
 
+/** Убирает одиночные суррогаты: их не переживает encodeURIComponent. */
+function wellFormed(value) {
+  const text = String(value || "");
+  if (typeof text.toWellFormed === "function") return text.toWellFormed();
+  return text.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])([\uDC00-\uDFFF])/g,
+    (match, before) => (before || "") + "\uFFFD"
+  );
+}
+
 function cleanName(value) {
-  return String(value || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  // Array.from режет по code points: slice(0, 60) мог разрезать emoji/флаг
+  // на два суррогата, и encodeURIComponent падал с «URI malformed».
+  return wellFormed(Array.from(text).slice(0, 60).join(""));
 }
 
 /** Достаёт host/port/подпись из URI конфига. null — если разобрать нельзя. */
@@ -1556,7 +1569,10 @@ function shortHash(text) {
 /** Делает подписи уникальными: при совпадении имени добавляет адрес. */
 function relabel(items) {
   const repeated = new Map();
-  for (const item of items) repeated.set(item.name, (repeated.get(item.name) || 0) + 1);
+  for (const item of items) {
+    item.name = wellFormed(item.name);
+    repeated.set(item.name, (repeated.get(item.name) || 0) + 1);
+  }
   const used = new Set();
   for (const item of items) {
     // Иконка страны — из подписи, из города/страны в имени или из домена.
@@ -1572,7 +1588,7 @@ function relabel(items) {
     while (used.has(name)) name = base + " · " + hash + " (" + suffix++ + ")";
     used.add(name);
     item.name = name;
-    item.uri = item.uri.split("#")[0] + "#" + encodeURIComponent(name);
+    item.uri = item.uri.split("#")[0] + "#" + encodeURIComponent(wellFormed(name));
   }
   return items;
 }
@@ -1923,6 +1939,7 @@ async function readAlive(env) {
       state: working.length ? "checked" : "unknown",
     };
   } catch (e) {
+    console.error("readAlive failed: " + String((e && e.stack) || e));
     return null;
   }
 }
@@ -2600,5 +2617,5 @@ export default {
   },
 };
 
-// Для проверки свежести из Node; на работу Worker не влияет.
-export { ageLabel, freshState, groupTitle };
+// Для проверки из Node; на работу Worker не влияет.
+export { ageLabel, freshState, groupTitle, endpointOf, relabel, isRussianItem, readAlive };
