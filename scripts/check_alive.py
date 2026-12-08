@@ -956,17 +956,31 @@ def write_cache(name: str, uris: list[str]) -> None:
 async def fetch_site_candidates(
     session: aiohttp.ClientSession, url: str, token: str, name: str
 ) -> list[str]:
-    """Кандидаты с нашего сайта: GitHub с мобильной сети закрыт, а он открыт."""
+    """Кандидаты с нашего сайта: GitHub с мобильной сети закрыт, а он открыт.
+
+    Две попытки: через прокси телефона запрос иногда падает на соединении
+    (ClientConnectorError), хотя сайт в этот момент открывается — следующий
+    запрос через секунду проходит. Второе значение ошибки печатается текстом:
+    по одному имени класса не видно, виноват прокси, DNS или таймаут.
+    """
     if not url or not token:
         return []
-    try:
-        async with session.get(url, headers=auth_headers(token)) as response:
-            if response.status != 200:
-                print(f"кандидаты с сайта: HTTP {response.status}")
-                return []
-            data = await response.json()
-    except Exception as exc:  # noqa: BLE001 — перейдём к источникам/кешу
-        print(f"кандидаты с сайта недоступны ({type(exc).__name__})")
+    data: dict[str, Any] | None = None
+    error = ""
+    for attempt in range(2):
+        try:
+            async with session.get(url, headers=auth_headers(token)) as response:
+                if response.status != 200:
+                    print(f"кандидаты с сайта: HTTP {response.status}")
+                    return []
+                data = await response.json()
+            break
+        except Exception as exc:  # noqa: BLE001 — перейдём к источникам/кешу
+            error = f"{type(exc).__name__}: {str(exc)[:140]}"
+            if attempt == 0:
+                await asyncio.sleep(2)
+    if data is None:
+        print(f"кандидаты с сайта недоступны ({error or 'нет ответа'})")
         return []
     uris = [uri for uri in data.get(name, []) if isinstance(uri, str)]
     if uris:
