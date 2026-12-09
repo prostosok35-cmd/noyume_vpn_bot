@@ -200,19 +200,30 @@ async def fetch_uris(session: aiohttp.ClientSession, url: str) -> list[str]:
     return []
 
 
-async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> bool:
+async def tcp_alive(
+    host: str,
+    port: int,
+    timeout: float,
+    sem: asyncio.Semaphore,
+    deadline: float | None = None,
+) -> bool:
     """Дешёвая проверка: отвечает ли host:port вообще.
 
     Сначала явно IPv4, потом IPv6. На мобильной сети у имени часто есть и AAAA,
     и A, но IPv6 не ходит: `open_connection(host, …)` берёт первый адрес из DNS,
     висит на нём весь таймаут и до рабочего IPv4 не доходит. Поэтому адреса
     резолвим сами и соединяемся уже с IP, в пределах общего таймаута.
+
+    deadline — общий потолок времени на всю пачку: после него новые адреса не
+    трогаем, чтобы повтор отвергнутых не съел бюджет всего прогона.
     """
     loop = asyncio.get_running_loop()
-    deadline = time.monotonic() + timeout
+    stop_at = time.monotonic() + timeout
     async with sem:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
         for family in (socket.AF_INET, socket.AF_INET6):
-            remaining = deadline - time.monotonic()
+            remaining = stop_at - time.monotonic()
             if remaining <= 0.2:
                 break
             try:
@@ -223,7 +234,7 @@ async def tcp_alive(host: str, port: int, timeout: float, sem: asyncio.Semaphore
             except (OSError, asyncio.TimeoutError):
                 continue
             for info in infos[:2]:
-                remaining = deadline - time.monotonic()
+                remaining = stop_at - time.monotonic()
                 if remaining <= 0.2:
                     break
                 writer = None
@@ -379,18 +390,28 @@ async def vpn_egress() -> tuple[bool, str]:
 
 
 async def prefilter(
-    items: list[dict[str, Any]], concurrency: int, timeout: float, label: str
+    items: list[dict[str, Any]],
+    concurrency: int,
+    timeout: float,
+    label: str,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Ступень 1: отсеиваем заведомо мёртвые адреса до запуска sing-box.
 
     TCP-рукопожатие в сотни раз дешевле полной проверки, поэтому через него
     можно прогнать весь список источников и на дорогую проверку отдать лучшие.
+
+    deadline — общий потолок времени на пачку: он нужен повтору отвергнутых,
+    чтобы тот не занял весь бюджет прогона.
     """
     if not items:
         return []
     sem = asyncio.Semaphore(concurrency)
     results = await asyncio.gather(
-        *(tcp_alive(str(item["host"]), int(item["port"]), timeout, sem) for item in items)
+        *(
+            tcp_alive(str(item["host"]), int(item["port"]), timeout, sem, deadline)
+            for item in items
+        )
     )
     flags = list(results)
     # Повтор для отсеянных: на мобильной сети SYN теряется пачками (перегрузка,
@@ -402,7 +423,13 @@ async def prefilter(
         await asyncio.sleep(1.0)
         again = await asyncio.gather(
             *(
-                tcp_alive(str(items[index]["host"]), int(items[index]["port"]), timeout, sem)
+                tcp_alive(
+                    str(items[index]["host"]),
+                    int(items[index]["port"]),
+                    timeout,
+                    sem,
+                    deadline,
+                )
                 for index in dead
             )
         )
@@ -413,6 +440,8 @@ async def prefilter(
     alive = [item for item, ok in zip(items, flags) if ok]
     second = f" (+{recovered} со второй попытки)" if recovered else ""
     print(f"{label}: сетевой фильтр {len(alive)} из {len(items)}{second}")
+    if deadline is not None and time.monotonic() >= deadline:
+        print(f"{label}: время на повтор вышло — часть адресов не проверял")
     # Когда проходят единицы, полезно видеть какие: по этим адресам можно
     # сразу сравнить с тем, что сейчас работает в VPN-клиенте, и понять,
     # режет ли сеть новые соединения или ошибка в проверке.
@@ -2305,20 +2334,25 @@ async def _run_inner(args: argparse.Namespace) -> int:
         reachable = await prefilter(
             candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
         )
+        # Сети, на которых уже работал хоть один узел: их адреса пробуем
+        # первыми и в повторе, и в доборе на проверку трафиком. Сеть оператора
+        # пускает не «всё российское», а отдельные сети.
+        known = known_subnets(
+            read_pool_cache()
+            + [entry["parsed"]["uri"] for entry in white_alive + regular_alive]
+        )
         # Повтор отвергнутых малыми пачками: на мобильной сети пачка SYN
         # отказывает там, где одиночный адрес открывается (в пуле это уже
-        # проверено на 185.178.208.167). Сортируем по знакомым /24: сеть
-        # оператора пускает не «всё российское», а отдельные сети.
+        # проверено на 185.178.208.167).
         if args.prefilter_retry > 0 and in_budget():
             found = {id(item) for item in reachable}
             missed = [item for item in candidates if id(item) not in found]
-            known = known_subnets(
-                read_pool_cache()
-                + [entry["parsed"]["uri"] for entry in white_alive + regular_alive]
-            )
             missed.sort(key=lambda item: retry_key(item, known))
             if args.prefilter_retry_max > 0:
                 missed = missed[: args.prefilter_retry_max]
+            retry_deadline = None
+            if args.prefilter_retry_budget > 0:
+                retry_deadline = time.monotonic() + args.prefilter_retry_budget
             if missed:
                 print(
                     f"белые: перепроверяю {len(missed)} отвергнутых по "
@@ -2331,6 +2365,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
                     args.prefilter_retry,
                     args.prefilter_retry_timeout,
                     "белые: повтор",
+                    deadline=retry_deadline,
                 )
                 if again:
                     order = {id(item): index for index, item in enumerate(candidates)}
@@ -2338,6 +2373,30 @@ async def _run_inner(args: argparse.Namespace) -> int:
                         reachable + again, key=lambda item: order[id(item)]
                     )
         reachable.sort(key=candidate_key)
+
+        # Ступень 1 дешёвая, но на мобильной сети она ошибается: пачка SYN
+        # теряется, а тот же адрес в одиночку открыт. Если после фильтра
+        # кандидатов мало, отдаём ступени 2 отвергнутых — иначе бюджет
+        # проверок трафиком стоит без дела (600 разрешено, 30 дошло).
+        fallback_ids: set[int] = set()
+        if args.traffic_fallback > 0 and in_budget():
+            found = {id(item) for item in reachable}
+            spare = [item for item in candidates if id(item) not in found]
+            room = min(
+                args.traffic_fallback,
+                args.limit_white - len(white_alive) - len(reachable),
+            )
+            if room > 0 and spare:
+                spare.sort(key=lambda item: retry_key(item, known))
+                chosen = spare[:room]
+                passed_count = len(reachable)
+                fallback_ids = {id(item) for item in chosen}
+                reachable += chosen
+                print(
+                    f"белые: фильтр пропустил {passed_count} — добавляю "
+                    f"{len(chosen)} отвергнутых на проверку трафиком без повторов",
+                    flush=True,
+                )
 
         # Ступень 2: дорогая проверка трафиком — только по отсеянным адресам,
         # и добираем порциями до лимита, пока не кончится бюджет проверок.
@@ -2360,13 +2419,25 @@ async def _run_inner(args: argparse.Namespace) -> int:
             pos += take
             budget -= take
             checked += len(batch)
-            fresh = await check_items(
-                checker,
-                batch,
-                f"новые · белые (до {pos}/{len(reachable)})",
-                retry=args.retry_fresh,
-                variant_retry=args.tls_retry,
-            )
+            label = f"новые · белые (до {pos}/{len(reachable)})"
+            fresh: list[dict[str, Any]] = []
+            passed = [item for item in batch if id(item) not in fallback_ids]
+            spare_batch = [item for item in batch if id(item) in fallback_ids]
+            if passed:
+                fresh += await check_items(
+                    checker,
+                    passed,
+                    label,
+                    retry=args.retry_fresh,
+                    variant_retry=args.tls_retry,
+                )
+            if spare_batch:
+                # Адрес, не прошедший даже TCP, почти наверняка мёртв: полный
+                # повтор и второй TLS-вариант стоят втрое дороже и находят
+                # единицы. Одна попытка — за те же минуты успевает больше.
+                fresh += await check_items(
+                    checker, spare_batch, f"{label} · без повторов"
+                )
             fresh.sort(key=order_key)
             white_alive += fresh
         white_alive = white_alive[: args.limit_white]
@@ -2552,6 +2623,9 @@ def main() -> int:
     # Потолок повтора отвергнутых: 0 — без потолка. На телефоне 80 адресов,
     # чтобы повтор не съел весь 20-минутный бюджет.
     parser.add_argument("--prefilter-retry-max", type=int, default=0)
+    # Потолок времени на этот повтор, секунды: 0 — без потолка. На телефоне
+    # 120 с, чтобы после него осталось время на проверку трафиком.
+    parser.add_argument("--prefilter-retry-budget", type=float, default=0.0)
     # "off" — не отсеивать адреса пула по TCP: на мобильной сети такой фильтр
     # даёт ложные отказы, а пул короткий, чтобы проверять его целиком.
     parser.add_argument("--pool-prefilter", choices=["on", "off"], default="on")
@@ -2570,6 +2644,10 @@ def main() -> int:
     parser.add_argument("--check-batch", type=int, default=120)
     # Бюджет дорогих проверок трафиком (ступень 2).
     parser.add_argument("--max-checks-white", type=int, default=400)
+    # Сколько отвергнутых сетевым фильтром адресов всё равно отдать ступени 2,
+    # когда прошедших мало: на мобильной сети TCP-отказ бывает ложным.
+    # 0 — не добирать.
+    parser.add_argument("--traffic-fallback", type=int, default=0)
     parser.add_argument("--max-checks-regular", type=int, default=120)
     # Доля обычных серверов относительно живых белых + нижняя граница.
     parser.add_argument("--regular-share", type=float, default=0.25)
