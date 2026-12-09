@@ -955,8 +955,9 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px;ma
 box-shadow:0 8px 22px rgba(109,94,252,.45);display:grid;place-items:center;font-size:16px}
 .pill{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;
 background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:12px;color:var(--muted)}
-.dot{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 0 4px rgba(74,222,128,.15)}
-.dot.bad{background:#f87171;box-shadow:0 0 0 4px rgba(248,113,113,.15)}
+.dot{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 0 4px rgba(74,222,128,.15);animation:breath 3s ease-in-out infinite}
+.dot.bad{background:#f87171;box-shadow:0 0 0 4px rgba(248,113,113,.15);animation:none}
+@keyframes breath{0%,100%{opacity:.8;box-shadow:0 0 0 3px rgba(74,222,128,.16)}50%{opacity:1;box-shadow:0 0 0 7px rgba(74,222,128,.04)}}
 .card{background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.028));
 border:1px solid var(--line);border-radius:var(--radius);backdrop-filter:blur(16px);
 box-shadow:0 18px 44px rgba(4,6,20,.55);padding:18px}
@@ -966,11 +967,13 @@ box-shadow:0 18px 44px rgba(4,6,20,.55);padding:18px}
 color:#d7dcff;background:rgba(4,6,20,.45);border:1px solid rgba(167,139,250,.18);border-radius:14px;
 padding:12px 13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .icon-btn{flex:none;width:42px;height:42px;border-radius:14px;border:1px solid var(--line);
-background:rgba(255,255,255,.06);color:var(--ink);font-size:17px;cursor:pointer;display:grid;place-items:center}
-.icon-btn:active{background:rgba(255,255,255,.12)}
+background:rgba(255,255,255,.06);color:var(--ink);font-size:17px;cursor:pointer;display:grid;place-items:center;
+transition:transform .12s ease,background .12s ease}
+.icon-btn:active{transform:scale(.94);background:rgba(255,255,255,.12)}
 .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
 .btn{display:flex;align-items:center;justify-content:center;height:50px;border-radius:16px;font-size:14.5px;
-font-weight:600;text-decoration:none;color:#fff;border:1px solid transparent}
+font-weight:600;text-decoration:none;color:#fff;border:1px solid transparent;transition:transform .12s ease,filter .12s ease}
+.btn:active{transform:scale(.975)}
 .btn.primary{background:linear-gradient(135deg,#6d5efc,#a855f7);box-shadow:0 12px 28px rgba(109,94,252,.38)}
 .btn.ghost{background:rgba(255,255,255,.055);border-color:var(--line)}
 .hint{margin-top:10px;font-size:12px;color:var(--muted);line-height:1.5}
@@ -981,6 +984,9 @@ font-weight:600;text-decoration:none;color:#fff;border:1px solid transparent}
 .stat{padding:14px 12px;border-radius:18px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
 .stat b{display:block;font-size:20px;font-weight:700}
 .stat span{font-size:11px;color:var(--muted)}
+.stat b.good{color:#86efac}
+.stat b.mid{color:#fcd34d}
+.stat b.slow{color:#fca5a5}
 .section-head{display:flex;align-items:baseline;justify-content:space-between;margin:22px 4px 10px}
 .section-head h2{margin:0;font-size:14px;font-weight:650}
 .section-head button{background:none;border:none;color:var(--accent);font-size:12.5px;padding:4px;cursor:pointer}
@@ -992,6 +998,10 @@ background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));
 .srv-host{font-size:11.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .best{display:inline-block;font-size:10px;font-weight:700;padding:3px 7px;border-radius:999px;margin-right:7px;
 color:#0a0f2e;background:linear-gradient(135deg,#fbbf24,#f59e0b)}
+.ping{flex:none;font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(74,222,128,.12);color:#86efac}
+.ping.mid{background:rgba(251,191,36,.13);color:#fcd34d}
+.ping.slow{background:rgba(248,113,113,.13);color:#fca5a5}
+.ping.na{background:rgba(255,255,255,.06);color:var(--muted)}
 .empty{padding:26px 18px;text-align:center;color:var(--muted);font-size:13px;line-height:1.6;
 border:1px dashed rgba(167,139,250,.28);border-radius:18px}
 footer{margin-top:24px;text-align:center;font-size:11.5px;color:var(--muted);line-height:1.6}
@@ -1053,8 +1063,14 @@ box-shadow:0 0 0 4px rgba(74,222,128,.16);animation:pulse 2.6s ease-in-out infin
 .card::after{content:"";position:absolute;top:-80%;left:-140%;width:55%;height:260%;pointer-events:none;
 background:linear-gradient(90deg,transparent,rgba(255,255,255,.06),transparent);
 transform:rotate(16deg);animation:sheen 14s ease-in-out infinite}
-.srv{transition:transform .18s ease,border-color .18s ease,background .18s ease}
-.srv:hover{transform:translateY(-1px);border-color:rgba(192,132,252,.38)}
+.srv{transition:transform .18s ease,border-color .18s ease,background .18s ease,box-shadow .18s ease}
+.srv:active{transform:scale(.995)}
+@media (hover:hover){
+.btn:hover{filter:brightness(1.08)}
+.icon-btn:hover{background:rgba(255,255,255,.12)}
+.nav button:hover{color:#c3c8ec}
+.srv:hover{transform:translateY(-1px);border-color:rgba(192,132,252,.4);background:linear-gradient(180deg,rgba(255,255,255,.08),rgba(255,255,255,.03));box-shadow:0 8px 22px rgba(109,94,252,.16)}
+}
 @keyframes float{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-7px) rotate(-1.1deg)}}
 @keyframes aura{0%,100%{opacity:.72;transform:scale(1)}50%{opacity:1;transform:scale(1.08)}}
 @keyframes pulse{0%,100%{box-shadow:0 0 0 3px rgba(74,222,128,.18)}50%{box-shadow:0 0 0 6px rgba(74,222,128,.05)}}
@@ -1077,7 +1093,7 @@ filter:drop-shadow(0 12px 26px rgba(0,0,0,.6));animation:float 8s ease-in-out in
 .premium h2{margin:7px 0 5px;font-size:20px;line-height:1.1;font-weight:800;color:#fff4e0}
 .premium p{margin:0;font-size:11.5px;line-height:1.5;color:#e6c9c9}
 @media (max-width:380px){.premium{min-height:152px}.premium-art{height:154px;right:-16px}.premium h2{font-size:18px}.premium-copy{padding:15px;max-width:66%}}
-@media (prefers-reduced-motion:reduce){.hero-art,.hero-aura,.hero-dot,.hero::after,.card::after,.premium-art,.premium::after,.tab.active{animation:none}.hero::after,.card::after,.premium::after{display:none}}
+@media (prefers-reduced-motion:reduce){.hero-art,.hero-aura,.hero-dot,.dot,.hero::after,.card::after,.premium-art,.premium::after,.tab.active{animation:none}.hero::after,.card::after,.premium::after{display:none}}
 /* ---- mini app shell ---- */
 main{padding-bottom:112px}
 .tab{display:none}
@@ -1149,7 +1165,7 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 </div>
 <div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту Telegram и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
 <button class="sub-servers" id="showServers" type="button">
-<span><b id="subServerCount">—</b> серверов в подписке</span>
+<span><b id="subServerCount">—</b> <span id="subServerWord">серверов</span> в подписке</span>
 <span class="sub-servers-go">Список →</span>
 </button>
 <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
@@ -1161,7 +1177,7 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 <button class="btn primary" id="restoreBtn" type="button" style="display:none;margin-top:12px">Подключить это устройство</button>
 </section>
 <section class="stats">
-<div class="stat"><b id="statServers">—</b><span>серверов</span></div>
+<div class="stat"><b>100</b><span>Мбит/с</span></div>
 <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
 <div class="stat"><b id="statUpd">—</b><span>обновление</span></div>
 </section>
@@ -1201,10 +1217,11 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 <details class="faq"><summary>Как добавить подписку?</summary><p>Скопируйте ссылку на главной или нажмите «Добавить в Happ». Ссылка одна и не меняется.</p></details>
 <details class="faq"><summary>Почему список серверов меняется?</summary><p>Публичные серверы живут недолго. Ссылка остаётся одной, а серверы внутри обновляются сами.</p></details>
 <details class="faq"><summary>Что такое Premium?</summary><p>Это свои серверы. Пока они не готовы — все серверы бесплатны.</p></details>
+<details class="faq"><summary>Почему у серверов нет пинга?</summary><p>Сейчас серверы идут через временный режим Cloudflare, поэтому пинг не проверяется. Когда проверка включится, цвет будет подсказывать скорость: зелёный — быстрый, жёлтый — средний, красный — медленный.</p></details>
 <a class="btn ghost" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Поддержка в Telegram</a>
 </section>
 </section>
-<footer id="footer">Подписка обновляется автоматически</footer>
+<footer id="footer">Обновление серверов: каждые 30 минут</footer>
 </main>
 <nav class="nav" aria-label="Разделы">
 <button type="button" data-tab="home" class="active">
@@ -1383,14 +1400,24 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 
   // Список серверов не зависит от входа: даже без Telegram человек видит,
   // что в подписке есть. Иначе вкладка оставалась на скелетонах.
+  function pingClass(ms) { return ms == null ? 'na' : ms < 180 ? '' : ms < 450 ? 'mid' : 'slow'; }
+  function serversWord(n) {
+    var m = Math.abs(n) % 100, d = m % 10;
+    if (d === 1 && m !== 11) return 'сервер';
+    if (d >= 2 && d <= 4 && (m < 12 || m > 14)) return 'сервера';
+    return 'серверов';
+  }
+
   function renderServerRows(servers) {
-    $('statServers').textContent = servers.length;
     var known = servers.filter(function (s) { return s.latency != null; });
+    var pingEl = $('statPing');
     if (known.length) {
       var avg = Math.round(known.reduce(function (a, s) { return a + s.latency; }, 0) / known.length);
-      $('statPing').textContent = avg + ' мс';
+      pingEl.textContent = avg + ' мс';
+      pingEl.className = avg < 180 ? 'good' : avg < 450 ? 'mid' : 'slow';
     } else {
-      $('statPing').textContent = '—';
+      pingEl.textContent = '—';
+      pingEl.className = '';
     }
     var box = $('servers');
     if (!servers.length) {
@@ -1408,8 +1435,7 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
       host.textContent = s.scheme.toUpperCase() + ' · ' + s.host + ':' + s.port;
       main.appendChild(name); main.appendChild(host);
       var ping = document.createElement('div');
-      ping.className = 'ping';
-      ping.style.cssText = 'flex:none;font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.06);color:#9aa3d0';
+      ping.className = 'ping ' + pingClass(s.latency);
       ping.textContent = s.latency == null ? '—' : s.latency + ' мс';
       row.appendChild(main); row.appendChild(ping);
       box.appendChild(row);
@@ -1418,9 +1444,11 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 
   function render() {
     if (!data) return;
+    $('footer').textContent = 'Обновление серверов: каждые ' + data.interval_min + ' минут';
     var heroServers = data.servers || [];
-    $('heroMeta').textContent = heroServers.length ? heroServers.length + ' серверов онлайн' : 'Серверы проверяются…';
+    $('heroMeta').textContent = heroServers.length ? heroServers.length + ' ' + serversWord(heroServers.length) + ' в подписке' : 'Серверы проверяются…';
     $('subServerCount').textContent = heroServers.length;
+    $('subServerWord').textContent = serversWord(heroServers.length);
     $('profServers').textContent = heroServers.length;
     $('profInterval').textContent = data.interval_min || '—';
     var missing = !data.subscription_url;
@@ -1451,10 +1479,9 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
     $('statUpd').textContent = data.interval_min + ' мин';
     renderServerRows(servers);
 
-    $('statusText').textContent = servers.length ? servers.length + ' серверов' : 'нет серверов';
+    $('statusText').textContent = servers.length ? 'Онлайн' : 'нет серверов';
     $('statusDot').classList.toggle('bad', !servers.length);
 
-    $('footer').textContent = 'Временный режим Cloudflare · без проверки пинга · обновление каждые ' + data.interval_min + ' мин';
     renderDevices();
   }
 

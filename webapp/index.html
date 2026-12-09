@@ -50,8 +50,11 @@
         box-shadow:0 8px 22px rgba(109,94,252,.45);display:grid;place-items:center;font-size:16px}
   .pill{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:999px;
         background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:12px;color:var(--muted)}
-  .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(74,222,128,.15)}
-  .dot.bad{background:var(--bad);box-shadow:0 0 0 4px rgba(248,113,113,.15)}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(74,222,128,.15);
+        animation:breath 3s ease-in-out infinite}
+  .dot.bad{background:var(--bad);box-shadow:0 0 0 4px rgba(248,113,113,.15);animation:none}
+  @keyframes breath{0%,100%{opacity:.8;box-shadow:0 0 0 3px rgba(74,222,128,.16)}
+    50%{opacity:1;box-shadow:0 0 0 7px rgba(74,222,128,.04)}}
 
   .card{
     background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.028));
@@ -91,6 +94,9 @@
   .stat{padding:14px 12px;border-radius:18px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
   .stat b{display:block;font-size:20px;font-weight:700;letter-spacing:.2px}
   .stat span{font-size:11px;color:var(--muted)}
+  .stat b.good{color:#86efac}
+  .stat b.mid{color:#fcd34d}
+  .stat b.slow{color:#fca5a5}
 
   .section-head{display:flex;align-items:baseline;justify-content:space-between;margin:22px 4px 10px}
   .section-head h2{margin:0;font-size:14px;font-weight:650;letter-spacing:.2px}
@@ -109,6 +115,7 @@
     margin-right:7px;color:#0a0f2e;background:linear-gradient(135deg,#fbbf24,#f59e0b);vertical-align:1px}
   .ping.mid{background:rgba(251,191,36,.13);color:#fcd34d}
   .ping.slow{background:rgba(248,113,113,.13);color:#fca5a5}
+  .ping.na{background:rgba(255,255,255,.06);color:var(--muted)}
 
   .empty{padding:26px 18px;text-align:center;color:var(--muted);font-size:13px;line-height:1.6;
     border:1px dashed rgba(167,139,250,.28);border-radius:18px}
@@ -166,8 +173,16 @@
   .card::after{content:"";position:absolute;top:-80%;left:-140%;width:55%;height:260%;pointer-events:none;
     background:linear-gradient(90deg,transparent,rgba(255,255,255,.06),transparent);
     transform:rotate(16deg);animation:sheen 14s ease-in-out infinite}
-  .srv{transition:transform .18s ease,border-color .18s ease,background .18s ease}
-  .srv:hover{transform:translateY(-1px);border-color:rgba(192,132,252,.38)}
+  .srv{transition:transform .18s ease,border-color .18s ease,background .18s ease,box-shadow .18s ease}
+  .srv:active{transform:scale(.995)}
+  @media (hover:hover){
+    .btn:hover{filter:brightness(1.08)}
+    .icon-btn:hover{background:rgba(255,255,255,.12)}
+    .nav button:hover{color:#c3c8ec}
+    .srv:hover{transform:translateY(-1px);border-color:rgba(192,132,252,.4);
+      background:linear-gradient(180deg,rgba(255,255,255,.08),rgba(255,255,255,.03));
+      box-shadow:0 8px 22px rgba(109,94,252,.16)}
+  }
   @keyframes float{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-7px) rotate(-1.1deg)}}
   @keyframes aura{0%,100%{opacity:.72;transform:scale(1)}50%{opacity:1;transform:scale(1.08)}}
   @keyframes pulse{0%,100%{box-shadow:0 0 0 3px rgba(74,222,128,.18)}50%{box-shadow:0 0 0 6px rgba(74,222,128,.05)}}
@@ -201,7 +216,7 @@
     .premium-copy{padding:15px;max-width:66%}
   }
   @media (prefers-reduced-motion:reduce){
-    .hero-art,.hero-aura,.hero-dot,.hero::after,.card::after,.premium-art,.premium::after,.tab.active{animation:none}
+    .hero-art,.hero-aura,.hero-dot,.dot,.hero::after,.card::after,.premium-art,.premium::after,.tab.active{animation:none}
     .hero::after,.card::after,.premium::after{display:none}
   }
 
@@ -278,14 +293,14 @@
       </div>
       <div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
       <button class="sub-servers" id="showServers" type="button">
-        <span><b id="subServerCount">—</b> серверов в подписке</span>
+        <span><b id="subServerCount">—</b> <span id="subServerWord">серверов</span> в подписке</span>
         <span class="sub-servers-go">Список →</span>
       </button>
       <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
     </section>
 
     <section class="stats">
-      <div class="stat"><b id="statServers">—</b><span>серверов</span></div>
+      <div class="stat"><b>100</b><span>Мбит/с</span></div>
       <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
       <div class="stat"><b id="statChecked">—</b><span>проверено</span></div>
     </section>
@@ -330,11 +345,12 @@
       <details class="faq"><summary>Как добавить подписку?</summary><p>Скопируйте ссылку на главной или нажмите «Добавить в Happ». Ссылка одна и не меняется.</p></details>
       <details class="faq"><summary>Почему список серверов меняется?</summary><p>Публичные серверы живут недолго. Ссылка остаётся одной, а серверы внутри обновляются сами.</p></details>
       <details class="faq"><summary>Что такое Premium?</summary><p>Это свои серверы. Пока они не готовы — все серверы бесплатны.</p></details>
+      <details class="faq"><summary>Почему у серверов нет пинга?</summary><p>Сейчас серверы идут через временный режим Cloudflare, поэтому пинг не проверяется. Когда проверка включится, цвет будет подсказывать скорость: зелёный — быстрый, жёлтый — средний, красный — медленный.</p></details>
       <a class="btn ghost" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Поддержка в Telegram</a>
     </section>
   </section>
 
-  <footer id="footer">Подписка обновляется автоматически</footer>
+  <footer id="footer">Обновление серверов: каждые 30 минут</footer>
 </main>
 
 <nav class="nav" aria-label="Разделы">
@@ -427,13 +443,20 @@
   $('premiumBackdrop').addEventListener('click', closePremium);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !sheet.hidden) closePremium(); });
 
-  function pingClass(ms) { return ms == null ? '' : ms < 180 ? '' : ms < 450 ? 'mid' : 'slow'; }
+  function pingClass(ms) { return ms == null ? 'na' : ms < 180 ? '' : ms < 450 ? 'mid' : 'slow'; }
+  function serversWord(n) {
+    const m = Math.abs(n) % 100, d = m % 10;
+    if (d === 1 && m !== 11) return 'сервер';
+    if (d >= 2 && d <= 4 && (m < 12 || m > 14)) return 'сервера';
+    return 'серверов';
+  }
 
   function render() {
     if (!data) return;
     const liveServers = data.servers || [];
-    $('heroMeta').textContent = liveServers.length ? liveServers.length + ' серверов онлайн' : 'Серверы проверяются…';
+    $('heroMeta').textContent = liveServers.length ? liveServers.length + ' ' + serversWord(liveServers.length) + ' в подписке' : 'Серверы проверяются…';
     $('subServerCount').textContent = liveServers.length;
+    $('subServerWord').textContent = serversWord(liveServers.length);
     $('profServers').textContent = liveServers.length;
     $('profInterval').textContent = data.interval_min;
     $('subUrl').textContent = data.subscription_url;
@@ -442,14 +465,14 @@
     if (data.demo) $('demoBadge').hidden = false;
 
     const servers = data.servers || [];
-    $('statServers').textContent = servers.length;
     $('statChecked').textContent = data.stats.checked || 0;
-    const avg = servers.length ? Math.round(servers.reduce((s, x) => s + (x.latency || 0), 0) / servers.length) : null;
-    $('statPing').textContent = avg == null ? '—' : avg + ' мс';
+    const withPing = servers.filter((s) => s.latency != null);
+    const avg = withPing.length ? Math.round(withPing.reduce((s, x) => s + x.latency, 0) / withPing.length) : null;
+    const pingEl = $('statPing');
+    pingEl.textContent = avg == null ? '—' : avg + ' мс';
+    pingEl.className = avg == null ? '' : avg < 180 ? 'good' : avg < 450 ? 'mid' : 'slow';
 
-    $('statusText').textContent = servers.length
-      ? servers.length + (data.mode === 'cloudflare' ? ' серверов' : ' онлайн')
-      : 'нет серверов';
+    $('statusText').textContent = servers.length ? 'Онлайн' : 'нет серверов';
     $('statusDot').classList.toggle('bad', !servers.length);
 
     const box = $('servers');
@@ -474,11 +497,7 @@
       });
     }
 
-    const t = data.stats.updated_at ? new Date(data.stats.updated_at) : null;
-    const when = t ? t.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : 'ещё не было';
-    $('footer').textContent = data.mode === 'cloudflare'
-      ? 'Временный режим Cloudflare · без проверки пинга · обновление каждые ' + data.interval_min + ' мин'
-      : 'Последняя проверка: ' + when + ' · автообновление каждые ' + data.interval_min + ' мин';
+    $('footer').textContent = 'Обновление серверов: каждые ' + data.interval_min + ' минут';
   }
 
   async function load() {
