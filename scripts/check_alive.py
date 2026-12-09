@@ -84,6 +84,13 @@ WHITELIST_SOURCES = (
     "https://raw.githubusercontent.com/LimeHi/LimeVPN/main/whitelist.txt",
     "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
     "https://raw.githubusercontent.com/kort0881/vpn-checker-backend/main/checked/RU_Best/ru_white_all_WHITE.txt",
+    # Добавлены 09.12.2026: старые 20 источников давали ~810 уникальных адресов,
+    # и телефон упирался в них. Эти пять — тоже под белые списки РФ.
+    "https://raw.githubusercontent.com/whoahaow/rjsxrd/refs/heads/main/githubmirror/bypass/bypass-all.txt",
+    "https://raw.githubusercontent.com/Hidashimora/free-vpn-anti-rkn/main/configs/30.txt",
+    "https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt",
+    "https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/mobile.txt",
+    "https://raw.githubusercontent.com/pie-with-jam/PulseProxy/main/githubmirror/30.txt",
 )
 REGULAR_SOURCES = (
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
@@ -128,6 +135,19 @@ RAW_PREFIX = "https://raw.githubusercontent.com/"
 # 25 с на попытку: источники качаются параллельно, и один зависший адрес не
 # должен держать весь прогон (раньше было 60 с на источник без зеркал).
 SOURCE_TIMEOUT = aiohttp.ClientTimeout(total=25, connect=8, sock_read=15)
+
+# Сколько кандидатов от сайта считаем достаточными. Если меньше — источники
+# качаем сами через зеркала и склеиваем: воркеру GitHub режет часть запросов,
+# и его список выходит коротким.
+SITE_ENOUGH = 600
+
+# Квота на один источник при склейке: иначе один большой сборник (26.txt —
+# 4300 строк) займёт весь список и вытеснит остальные.
+PER_SOURCE_CANDIDATES = 300
+
+# Потолок кандидатов на прогон: 2500 адресов при 12 соединениях — это 8–10
+# минут на телефоне, влезает в бюджет 20 минут.
+MAX_CANDIDATES = 2500
 
 
 def mirror_urls(url: str) -> list[str]:
@@ -1006,14 +1026,29 @@ async def candidate_uris(
     кандидаты брались из кеша, и по логу нельзя было понять, что происходит.
     """
     uris = await fetch_site_candidates(session, url, token, name)
+    # Сайт отдаёт только то, что воркер успел скачать: GitHub режет часть его
+    # запросов, и список выходит коротким. Тогда источники качаем сами через
+    # зеркала и склеиваем — сайт первым, дубли убираем. Так у телефона всегда
+    # весь список, даже когда воркер получил половину.
+    if len(uris) < SITE_ENOUGH:
+        bodies = await asyncio.gather(*(fetch_uris(session, source) for source in sources))
+        gathered = [
+            uri for body in bodies for uri in body[:PER_SOURCE_CANDIDATES]
+        ]
+        if gathered:
+            seen: set[str] = set()
+            merged: list[str] = []
+            for uri in uris + gathered:
+                if uri in seen:
+                    continue
+                seen.add(uri)
+                merged.append(uri)
+            write_cache(name, merged)
+            print(f"сайт дал {len(uris)}, источники — ещё {len(gathered)}; всего {len(merged)}")
+            return merged, "сайт + источники GitHub" if uris else "источники GitHub"
     if uris:
         write_cache(name, uris)
         return uris, "сайт"
-    bodies = await asyncio.gather(*(fetch_uris(session, source) for source in sources))
-    gathered = [uri for body in bodies for uri in body]
-    if gathered:
-        write_cache(name, gathered)
-        return gathered, "источники GitHub"
     cached = read_cache(name)
     if cached:
         print(f"источники недоступны — беру кеш прошлого прогона · {name}: {len(cached)}")
@@ -1059,7 +1094,10 @@ def select_candidates(
     if not rest:
         return head
     step = offset_hours % len(rest)
-    return head + rest[step:] + rest[:step]
+    ordered = head + rest[step:] + rest[:step]
+    # Хвост сверх потолка не проверяем: он вернётся в следующем часу,
+    # когда ротация сдвинется.
+    return ordered[:MAX_CANDIDATES]
 
 
 FLAG_RE = re.compile("[\U0001F1E6-\U0001F1FF]{2}")

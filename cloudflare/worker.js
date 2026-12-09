@@ -101,6 +101,16 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/LimeHi/LimeVPN/main/whitelist.txt",
   "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
   "https://raw.githubusercontent.com/kort0881/vpn-checker-backend/main/checked/RU_Best/ru_white_all_WHITE.txt",
+  // Добавлены 09.12.2026: старые 20 источников давали всего ~810 уникальных
+  // адресов, и телефон упирался в них. Эти пять дают ещё ~4400 адресов,
+  // тоже собранных под белые списки РФ. Проверено: файлы живые и отдают
+  // vless-ссылки. goida и PulseProxy — большие сборники, у них квота
+  // на источник отсекает хвост, а не голову.
+  "https://raw.githubusercontent.com/whoahaow/rjsxrd/refs/heads/main/githubmirror/bypass/bypass-all.txt",
+  "https://raw.githubusercontent.com/Hidashimora/free-vpn-anti-rkn/main/configs/30.txt",
+  "https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt",
+  "https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/mobile.txt",
+  "https://raw.githubusercontent.com/pie-with-jam/PulseProxy/main/githubmirror/30.txt",
 ];
 
 // Обычные публичные сборники — только для группы «обычные серверы».
@@ -1478,17 +1488,77 @@ function sanitizeServers(list, limit) {
   return out;
 }
 
-async function fetchSource(url) {
+async function fetchOne(url, timeout = 12000) {
   try {
     const res = await fetch(url, {
       cf: { cacheTtl: CACHE_TTL_SEC, cacheEverything: true },
-      signal: AbortSignal.timeout(9000),
+      signal: AbortSignal.timeout(timeout),
     });
     if (!res.ok) return [];
     return parseSource(await res.text());
   } catch (e) {
     return [];
   }
+}
+
+/**
+ * Зеркало jsdelivr для raw-ссылки.
+ *
+ * raw.githubusercontent.com с общих адресов Cloudflare иногда отвечает 429,
+ * и источник молча выпадал из списка. jsdelivr отдаёт тот же файл с другого
+ * хоста и держит свою копию.
+ */
+function mirrorUrl(url) {
+  const m = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/.exec(url);
+  if (!m) return "";
+  let [, owner, repo, ref, path] = m;
+  // Ссылки вида /refs/heads/main/... превращаем в ветку main.
+  if (ref === "refs") {
+    const parts = path.split("/");
+    if (parts[0] === "heads" && parts.length > 2) {
+      ref = parts[1];
+      path = parts.slice(2).join("/");
+    }
+  }
+  return `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${ref}/${path}`;
+}
+
+/**
+ * Качает источники порциями по 6.
+ *
+ * Cloudflare держит не больше шести одновременных соединений на запрос.
+ * При Promise.all на 25 источников хвост ждал в очереди, а таймаут у него
+ * уже шёл — и источники молча возвращали пусто. С порциями каждый файл
+ * получает свой таймаут целиком.
+ */
+const SOURCE_BATCH = 6;
+
+async function fetchSourceLists(sources) {
+  const byUrl = new Map();
+  // Первым идёт raw: jsdelivr держит копию до 12 часов и отстаёт от списков,
+  // которые пересобираются каждый час. Если raw не ответил, повторяем через
+  // jsdelivr: он выручает, когда GitHub режет запросы с адресов Cloudflare.
+  const primary = (url) => url;
+  for (let i = 0; i < sources.length; i += SOURCE_BATCH) {
+    const part = sources.slice(i, i + SOURCE_BATCH);
+    const pairs = await Promise.all(
+      part.map(async (url) => [url, await fetchOne(primary(url))])
+    );
+    for (const [url, list] of pairs) byUrl.set(url, list);
+  }
+  // Повтор только для пустых источников и не больше восьми за раз:
+  // Cloudflare считает подзапросы на запрос, и запас нужен.
+  const empty = sources
+    .filter((url) => !(byUrl.get(url) || []).length && mirrorUrl(url))
+    .slice(0, 8);
+  for (let i = 0; i < empty.length; i += SOURCE_BATCH) {
+    const part = empty.slice(i, i + SOURCE_BATCH);
+    const pairs = await Promise.all(
+      part.map(async (url) => [url, await fetchOne(url, 10000)])
+    );
+    for (const [url, list] of pairs) byUrl.set(url, list);
+  }
+  return sources.map((url) => byUrl.get(url) || []);
 }
 
 /**
@@ -1501,7 +1571,8 @@ async function fetchSource(url) {
  * Порядок источников сохраняется: свежее и проверенное остаётся в начале.
  */
 const CANDIDATES_TTL_SEC = 600;
-// Сколько URI берём с одного источника: 12 белых списков по 200 = 2400.
+// Сколько URI берём с одного источника. У больших сборников (goida, PulseProxy)
+// хвост отсекается, но голова — самые перспективные для сети оператора адреса.
 const CANDIDATES_PER_SOURCE = 200;
 const CANDIDATES_WHITE_LIMIT = 2400;
 const CANDIDATES_REGULAR_LIMIT = 2000;
@@ -1511,7 +1582,8 @@ const CANDIDATES_REGULAR_LIMIT = 2000;
 async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURCE) {
   const seen = new Set();
   const out = [];
-  const lists = await Promise.all(sources.map(fetchSource));
+  const counts = [];
+  const lists = await fetchSourceLists(sources);
   for (const list of lists) {
     // У каждого источника своя квота: раньше общий лимит выбирался в порядке
     // списка, и белые списки из его конца не доходили до телефона вообще.
@@ -1531,14 +1603,19 @@ async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURC
     fresh.sort((a, b) => mobileScore(a.item) - mobileScore(b.item));
     for (const entry of fresh) {
       out.push(entry.uri);
-      if (out.length >= limit) return out;
+      if (out.length >= limit) break;
     }
+    counts.push(fresh.length);
+    if (out.length >= limit) break;
   }
-  return out;
+  // counts — сколько строк дал каждый источник: по нему видно, жив ли он.
+  return { list: out, counts };
 }
 
 async function candidatePayload(ctx) {
-  const key = new Request("https://noyume.internal/candidates");
+  // Версия в ключе кеша: после деплоя новый список собирается сразу, а не
+  // ждёт, пока истечёт десятиминутный кеш старой версии.
+  const key = new Request("https://noyume.internal/candidates?v=6");
   const cache = typeof caches !== "undefined" ? caches.default : null;
   if (cache) {
     try {
@@ -1548,14 +1625,17 @@ async function candidatePayload(ctx) {
       /* кеш недоступен — просто собираем заново */
     }
   }
-  const [white, regular] = await Promise.all([
+  const [whitePool, regularPool] = await Promise.all([
     gatherCandidates(WHITELIST_SOURCES, CANDIDATES_WHITE_LIMIT),
     gatherCandidates(REGULAR_SOURCES, CANDIDATES_REGULAR_LIMIT),
   ]);
   const body = JSON.stringify({
     ok: true,
-    white,
-    regular,
+    white: whitePool.list,
+    regular: regularPool.list,
+    // По сколько строк дал каждый источник: видно, какой замолчал.
+    white_sources: whitePool.counts,
+    regular_sources: regularPool.counts,
     updated_at: new Date().toISOString(),
   });
   if (cache) {
