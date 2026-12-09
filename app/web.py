@@ -5,6 +5,7 @@ URL /sub/<token> не меняется никогда — меняется то�
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hmac
 import io
@@ -24,6 +25,11 @@ from .webapp_auth import parse_init_data
 log = logging.getLogger(__name__)
 
 WEBAPP_FILE = Path(__file__).resolve().parent.parent / "webapp" / "index.html"
+ART_DIR = WEBAPP_FILE.parent / "art"
+# aiohttp 3.14 собирает свой список типов без /etc/mime.types, поэтому .webp
+# уходил как application/octet-stream: браузер с nosniff такую картинку не покажет.
+ART_TYPES = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg"}
+
 
 
 def build_subscription(body_lines: list[str], settings: Settings) -> str:
@@ -188,6 +194,18 @@ def create_app(db: DB, settings: Settings) -> web.Application:
             headers={"Cache-Control": "no-store"},
         )
 
+    async def art(request: web.Request) -> web.Response:
+        path = (ART_DIR / request.match_info["name"]).resolve()
+        if path.parent != ART_DIR.resolve() or not path.is_file():
+            raise web.HTTPNotFound()
+        # Арты маленькие (до 150 КБ), поэтому незачем держать общий поток.
+        body = await asyncio.to_thread(path.read_bytes)
+        return web.Response(
+            body=body,
+            content_type=ART_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     async def webapp(_: web.Request) -> web.Response:
         try:
             html = WEBAPP_FILE.read_text(encoding="utf-8")
@@ -200,6 +218,7 @@ def create_app(db: DB, settings: Settings) -> web.Application:
             headers={"Cache-Control": "no-store"},
         )
 
+    app.router.add_get("/art/{name}", art)
     app.router.add_get("/", webapp)
     app.router.add_get("/app", webapp)
     app.router.add_get("/healthz", healthz)

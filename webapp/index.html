@@ -124,46 +124,249 @@
   @keyframes shimmer{from{background-position:120% 0}to{background-position:-120% 0}}
   .badge{display:inline-block;margin-left:8px;font-size:10px;padding:3px 8px;border-radius:999px;
     background:rgba(251,191,36,.14);color:#fcd34d;border:1px solid rgba(251,191,36,.25);vertical-align:middle}
+  .badge[hidden]{display:none}
+
+  /* ---- art, backgrounds and surface effects ---- */
+  body::after{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;
+    background:url('/art/bg.webp') center 16%/cover no-repeat;opacity:.19;
+    filter:saturate(.9) blur(1.5px);
+    -webkit-mask-image:linear-gradient(180deg,#000 0%,rgba(0,0,0,.6) 52%,transparent 100%);
+    mask-image:linear-gradient(180deg,#000 0%,rgba(0,0,0,.6) 52%,transparent 100%)}
+  html::after{content:"";position:fixed;inset:0;z-index:6;pointer-events:none;opacity:.045;mix-blend-mode:overlay;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E")}
+  .logo{background-image:url('/art/avatar.webp');background-size:cover;background-position:50% 38%;
+    background-color:#6d5efc;border:1px solid rgba(216,180,254,.55);
+    box-shadow:0 8px 22px rgba(109,94,252,.45),0 0 0 4px rgba(168,85,247,.12)}
+  .hero{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;
+    min-height:236px;margin-bottom:14px;border-radius:26px;border:1px solid rgba(192,132,252,.3);
+    background:linear-gradient(130deg,#1b1042 0%,#2a1060 46%,#0b0820 100%);
+    box-shadow:0 22px 56px rgba(3,4,18,.65),inset 0 1px 0 rgba(255,255,255,.12)}
+  .hero-bg{position:absolute;inset:0;z-index:0;background:url('/art/bg.webp') center 20%/cover no-repeat;
+    opacity:.5;transform:scale(1.08);filter:blur(7px) saturate(1.05)}
+  .hero::before{content:"";position:absolute;inset:0;z-index:1;
+    background:linear-gradient(90deg,rgba(9,6,28,.95) 0%,rgba(11,7,32,.74) 44%,rgba(11,7,32,.04) 74%),
+               linear-gradient(0deg,rgba(6,5,20,.88) 0%,rgba(6,5,20,0) 58%)}
+  .hero-aura{position:absolute;right:-36px;bottom:-24px;z-index:1;width:250px;height:250px;border-radius:50%;
+    background:radial-gradient(circle,rgba(168,85,247,.55),rgba(99,102,241,.18) 55%,transparent 72%);
+    filter:blur(16px);animation:aura 7s ease-in-out infinite}
+  .hero-art{position:absolute;right:-20px;bottom:-4px;z-index:2;height:226px;width:auto;
+    filter:drop-shadow(0 14px 26px rgba(0,0,0,.55));animation:float 7s ease-in-out infinite;
+    user-select:none;-webkit-user-drag:none}
+  .hero::after{content:"";position:absolute;left:-60%;top:-70%;z-index:2;width:55%;height:240%;pointer-events:none;
+    background:linear-gradient(90deg,transparent,rgba(255,255,255,.09),transparent);
+    transform:rotate(16deg);animation:sheen 10s ease-in-out infinite}
+  .hero-copy{position:relative;z-index:3;max-width:60%;padding:20px 18px}
+  .hero-tag{font-size:9px;font-weight:700;letter-spacing:.2em;text-transform:uppercase;color:#d8b4fe}
+  .hero h1{margin:8px 0 8px;font-size:23px;line-height:1.1;font-weight:800;letter-spacing:-.02em}
+  .hero p{margin:0;font-size:11.5px;line-height:1.5;color:#c7c9ea}
+  .hero-dot{display:inline-block;width:6px;height:6px;margin-right:7px;border-radius:50%;background:#4ade80;
+    box-shadow:0 0 0 4px rgba(74,222,128,.16);animation:pulse 2.6s ease-in-out infinite;vertical-align:1px}
+  .card{position:relative;overflow:hidden;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 18px 44px rgba(4,6,20,.55)}
+  .card::after{content:"";position:absolute;top:-80%;left:-140%;width:55%;height:260%;pointer-events:none;
+    background:linear-gradient(90deg,transparent,rgba(255,255,255,.06),transparent);
+    transform:rotate(16deg);animation:sheen 14s ease-in-out infinite}
+  .srv{transition:transform .18s ease,border-color .18s ease,background .18s ease}
+  .srv:hover{transform:translateY(-1px);border-color:rgba(192,132,252,.38)}
+  @keyframes float{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-7px) rotate(-1.1deg)}}
+  @keyframes aura{0%,100%{opacity:.72;transform:scale(1)}50%{opacity:1;transform:scale(1.08)}}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 3px rgba(74,222,128,.18)}50%{box-shadow:0 0 0 6px rgba(74,222,128,.05)}}
+  @keyframes sheen{0%,64%{left:-60%}88%,100%{left:140%}}
+  @media (max-width:380px){
+    .hero{min-height:214px}
+    .hero-art{height:222px;right:-34px}
+    .hero h1{font-size:21px}
+    .hero-copy{padding:15px;max-width:68%}
+  }
+  .premium{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;
+    min-height:168px;margin-top:14px;border-radius:24px;border:1px solid rgba(212,175,55,.34);
+    background:linear-gradient(120deg,#2a0710 0%,#4a0d1c 48%,#180409 100%);
+    box-shadow:0 18px 44px rgba(20,3,8,.55),inset 0 1px 0 rgba(255,215,130,.16)}
+  .premium::before{content:"";position:absolute;inset:0;z-index:0;
+    background:radial-gradient(300px 170px at 86% 18%,rgba(212,175,55,.22),transparent 70%),
+               radial-gradient(240px 160px at 8% 100%,rgba(190,24,93,.28),transparent 70%)}
+  .premium::after{content:"";position:absolute;left:-60%;top:-70%;z-index:2;width:55%;height:240%;pointer-events:none;
+    background:linear-gradient(90deg,transparent,rgba(255,225,150,.10),transparent);
+    transform:rotate(16deg);animation:sheen 12s ease-in-out infinite}
+  .premium-art{position:absolute;right:-12px;bottom:-6px;z-index:1;height:172px;width:auto;
+    filter:drop-shadow(0 12px 26px rgba(0,0,0,.6));animation:float 8s ease-in-out infinite}
+  .premium-copy{position:relative;z-index:3;max-width:64%;padding:18px}
+  .premium-tag{font-size:9px;font-weight:700;letter-spacing:.2em;text-transform:uppercase;color:#f3d98b}
+  .premium h2{margin:7px 0 5px;font-size:20px;line-height:1.1;font-weight:800;color:#fff4e0}
+  .premium p{margin:0;font-size:11.5px;line-height:1.5;color:#e6c9c9}
+  @media (max-width:380px){
+    .premium{min-height:152px}
+    .premium-art{height:154px;right:-16px}
+    .premium h2{font-size:18px}
+    .premium-copy{padding:15px;max-width:66%}
+  }
+  @media (prefers-reduced-motion:reduce){
+    .hero-art,.hero-aura,.hero-dot,.hero::after,.card::after,.premium-art,.premium::after,.tab.active{animation:none}
+    .hero::after,.card::after,.premium::after{display:none}
+  }
+
+  /* ---- mini app shell ---- */
+  main{padding-bottom:112px}
+  .tab{display:none}
+  .tab.active{display:block;animation:tabIn .22s ease}
+  @keyframes tabIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .sub-servers{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
+    margin-top:12px;padding:11px 2px 0;border:0;border-top:1px solid rgba(167,139,250,.16);
+    background:none;color:var(--muted);font:inherit;font-size:12px;cursor:pointer;text-align:left}
+  .sub-servers b{color:var(--ink)}
+  .sub-servers-go{color:var(--accent);font-weight:600;white-space:nowrap}
+  .premium{cursor:pointer}
+  .premium-more{display:inline-block;margin-top:9px;font-size:10.5px;font-weight:600;color:#f3d98b}
+  .nav{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:30;
+    width:min(420px,calc(100% - 24px));display:flex;gap:4px;padding:7px;border-radius:22px;
+    background:rgba(10,8,28,.86);border:1px solid rgba(167,139,250,.22);
+    backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 18px 44px rgba(0,0,0,.55)}
+  .nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 2px 7px;
+    border:0;background:none;color:#8f97c4;font:inherit;font-size:10px;border-radius:16px;cursor:pointer;
+    transition:color .15s ease,background .15s ease}
+  .nav button.active{color:#fff;background:linear-gradient(180deg,rgba(139,123,255,.3),rgba(139,123,255,.08))}
+  .nav svg{width:20px;height:20px}
+  .faq{border-top:1px solid rgba(167,139,250,.14);padding:12px 0}
+  .faq:first-of-type{border-top:0;padding-top:0}
+  .faq summary{cursor:pointer;font-size:13px;font-weight:600;list-style:none;display:flex;justify-content:space-between;gap:10px}
+  .faq summary::-webkit-details-marker{display:none}
+  .faq summary::after{content:"+";color:#a78bfa;font-weight:700}
+  .faq[open] summary::after{content:"–"}
+  .faq p{margin:8px 0 0;font-size:12px;line-height:1.55;color:var(--muted)}
+  .sheet{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px}
+  .sheet[hidden]{display:none}
+  .sheet-backdrop{position:absolute;inset:0;background:rgba(3,4,14,.74);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+  .sheet-card{position:relative;width:100%;max-width:360px;overflow:hidden;padding:22px;border-radius:26px;
+    background:linear-gradient(160deg,#2a0710,#180409);border:1px solid rgba(212,175,55,.4);
+    box-shadow:0 30px 80px rgba(0,0,0,.6)}
+  .sheet-art{position:absolute;right:-26px;top:-12px;height:190px;opacity:.5;filter:blur(.3px);pointer-events:none}
+  .sheet-card h2{position:relative;z-index:1;margin:8px 0 6px;font-size:22px;line-height:1.1;color:#fff4e0}
+  .sheet-card p{position:relative;z-index:1;margin:0;max-width:78%;font-size:12.5px;line-height:1.55;color:#e6c9c9}
+  .sheet-card .btn{position:relative;z-index:1;margin-top:16px}
+  .toast{bottom:96px}
 </style>
 </head>
 <body>
 <main>
   <header>
-    <div class="brand"><div class="logo">🛡</div><div>Noyume VPN<span id="demoBadge" class="badge" hidden>превью</span></div></div>
+    <div class="brand"><div class="logo" aria-hidden="true"></div><div>Noyume VPN<span id="demoBadge" class="badge" hidden>превью</span></div></div>
     <div class="pill"><span class="dot" id="statusDot"></span><span id="statusText">загрузка…</span></div>
   </header>
 
-  <section class="card">
-    <div class="label">Ваша личная ссылка</div>
-    <div class="key">
-      <div class="key-text" id="subUrl">…</div>
-      <button class="icon-btn" id="copyBtn" title="Скопировать">⧉</button>
-      <button class="icon-btn" id="qrBtn" title="QR-код">▦</button>
-    </div>
-    <div class="actions">
-      <a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
-      <a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
-    </div>
-    <div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
-    <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
+  <section class="tab active" id="tab-home">
+    <section class="hero" aria-label="Noyume VPN — waifu edition">
+      <div class="hero-bg"></div>
+      <div class="hero-aura"></div>
+      <img class="hero-art" src="/art/character.webp" alt="">
+      <div class="hero-copy">
+        <span class="hero-tag">Noyume · Waifu edition</span>
+        <h1>VPN<br>с характером</h1>
+        <p><span class="hero-dot"></span><span id="heroMeta">Серверы проверяются…</span></p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="label">Ваша личная ссылка</div>
+      <div class="key">
+        <div class="key-text" id="subUrl">…</div>
+        <button class="icon-btn" id="copyBtn" title="Скопировать">⧉</button>
+        <button class="icon-btn" id="qrBtn" title="QR-код">▦</button>
+      </div>
+      <div class="actions">
+        <a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
+        <a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
+      </div>
+      <div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
+      <button class="sub-servers" id="showServers" type="button">
+        <span><b id="subServerCount">—</b> серверов в подписке</span>
+        <span class="sub-servers-go">Список →</span>
+      </button>
+      <div class="qr" id="qrWrap"><img id="qrImage" alt="QR подписки"></div>
+    </section>
+
+    <section class="stats">
+      <div class="stat"><b id="statServers">—</b><span>серверов</span></div>
+      <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
+      <div class="stat"><b id="statChecked">—</b><span>проверено</span></div>
+    </section>
+
+    <section class="premium" id="premiumCard" role="button" tabindex="0" aria-label="Premium — скоро">
+      <div class="premium-copy">
+        <span class="premium-tag">Premium · скоро</span>
+        <h2>Покои демонессы</h2>
+        <p>Свои серверы, отдельно от общих списков.</p>
+        <span class="premium-more">Подробнее →</span>
+      </div>
+      <img class="premium-art" src="/art/demon.webp" alt="">
+    </section>
   </section>
 
-  <section class="stats">
-    <div class="stat"><b id="statServers">—</b><span>серверов</span></div>
-    <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
-    <div class="stat"><b id="statChecked">—</b><span>проверено</span></div>
+  <section class="tab" id="tab-servers">
+    <div class="section-head">
+      <h2>Серверы подписки</h2>
+      <button id="refreshBtn">Обновить</button>
+    </div>
+    <div class="servers" id="servers">
+      <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+    </div>
   </section>
 
-  <div class="section-head">
-    <h2>Доступные серверы</h2>
-    <button id="refreshBtn">Обновить</button>
-  </div>
-  <div class="servers" id="servers">
-    <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
-  </div>
+  <section class="tab" id="tab-profile">
+    <section class="card">
+      <div class="label">Подписка</div>
+      <div class="who">Noyume VPN</div>
+      <div class="dev-count">Серверов: <span id="profServers">—</span> · обновление каждые <span id="profInterval">—</span> мин</div>
+      <div class="hint">Ссылка привязана к аккаунту Telegram. Управление устройствами — в боте @noyume_vpn_bot.</div>
+    </section>
+    <section class="card" style="margin-top:14px">
+      <div class="label">Поддержка</div>
+      <a class="btn ghost" href="https://t.me/noyume_vpn_bot">Написать в Telegram</a>
+    </section>
+  </section>
+
+  <section class="tab" id="tab-help">
+    <section class="card">
+      <div class="label">Помощь</div>
+      <details class="faq"><summary>Как добавить подписку?</summary><p>Скопируйте ссылку на главной или нажмите «Добавить в Happ». Ссылка одна и не меняется.</p></details>
+      <details class="faq"><summary>Почему список серверов меняется?</summary><p>Публичные серверы живут недолго. Ссылка остаётся одной, а серверы внутри обновляются сами.</p></details>
+      <details class="faq"><summary>Что такое Premium?</summary><p>Это свои серверы. Пока они не готовы — все серверы бесплатны.</p></details>
+      <a class="btn ghost" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Поддержка в Telegram</a>
+    </section>
+  </section>
 
   <footer id="footer">Подписка обновляется автоматически</footer>
 </main>
+
+<nav class="nav" aria-label="Разделы">
+  <button type="button" data-tab="home" class="active">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
+    <span>Главная</span>
+  </button>
+  <button type="button" data-tab="servers">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
+    <span>Серверы</span>
+  </button>
+  <button type="button" data-tab="profile">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>
+    <span>Профиль</span>
+  </button>
+  <button type="button" data-tab="help">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7"/><path d="M12 17h.01"/></svg>
+    <span>Помощь</span>
+  </button>
+</nav>
+
+<div class="sheet" id="premiumSheet" hidden>
+  <div class="sheet-backdrop" id="premiumBackdrop"></div>
+  <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="premiumTitle">
+    <img class="sheet-art" src="/art/demon.webp" alt="">
+    <span class="premium-tag">Premium · скоро</span>
+    <h2 id="premiumTitle">Покои демонессы</h2>
+    <p>Премиум — это свои серверы. Они появятся позже. Сейчас все серверы бесплатны.</p>
+    <button class="btn primary" id="premiumClose" type="button">Понятно</button>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -204,10 +407,35 @@
   };
   const haptic = (type) => { try { tg && tg.HapticFeedback && tg.HapticFeedback.impactOccurred(type); } catch (e) {} };
 
+  const tabs = Array.from(document.querySelectorAll('.nav button'));
+  function showTab(name) {
+    document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('active', s.id === 'tab-' + name));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    window.scrollTo(0, 0);
+  }
+  tabs.forEach((b) => b.addEventListener('click', () => { haptic('light'); showTab(b.dataset.tab); }));
+  $('showServers').addEventListener('click', () => { haptic('light'); showTab('servers'); });
+
+  const sheet = $('premiumSheet');
+  const openPremium = () => { sheet.hidden = false; haptic('light'); };
+  const closePremium = () => { sheet.hidden = true; };
+  $('premiumCard').addEventListener('click', openPremium);
+  $('premiumCard').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPremium(); }
+  });
+  $('premiumClose').addEventListener('click', closePremium);
+  $('premiumBackdrop').addEventListener('click', closePremium);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !sheet.hidden) closePremium(); });
+
   function pingClass(ms) { return ms == null ? '' : ms < 180 ? '' : ms < 450 ? 'mid' : 'slow'; }
 
   function render() {
     if (!data) return;
+    const liveServers = data.servers || [];
+    $('heroMeta').textContent = liveServers.length ? liveServers.length + ' серверов онлайн' : 'Серверы проверяются…';
+    $('subServerCount').textContent = liveServers.length;
+    $('profServers').textContent = liveServers.length;
+    $('profInterval').textContent = data.interval_min;
     $('subUrl').textContent = data.subscription_url;
     $('happBtn').href = data.happ;
     $('incyBtn').href = data.incy;
