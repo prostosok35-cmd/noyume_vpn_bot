@@ -1381,6 +1381,41 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
       .catch(function (err) { btn.disabled = false; toast(String(err.message || err)); });
   }
 
+  // Список серверов не зависит от входа: даже без Telegram человек видит,
+  // что в подписке есть. Иначе вкладка оставалась на скелетонах.
+  function renderServerRows(servers) {
+    $('statServers').textContent = servers.length;
+    var known = servers.filter(function (s) { return s.latency != null; });
+    if (known.length) {
+      var avg = Math.round(known.reduce(function (a, s) { return a + s.latency; }, 0) / known.length);
+      $('statPing').textContent = avg + ' мс';
+    } else {
+      $('statPing').textContent = '—';
+    }
+    var box = $('servers');
+    if (!servers.length) {
+      box.innerHTML = '<div class="empty">Серверы ещё собираются.<br>Загляните через пару минут — список появится сам.</div>';
+      return;
+    }
+    box.innerHTML = '';
+    servers.forEach(function (s) {
+      var row = document.createElement('div'); row.className = 'srv';
+      var main = document.createElement('div'); main.className = 'srv-main';
+      var name = document.createElement('div'); name.className = 'srv-name';
+      if (s.best) { var b = document.createElement('span'); b.className = 'best'; b.textContent = 'ЛУЧШИЙ'; name.appendChild(b); }
+      name.appendChild(document.createTextNode(s.name));
+      var host = document.createElement('div'); host.className = 'srv-host';
+      host.textContent = s.scheme.toUpperCase() + ' · ' + s.host + ':' + s.port;
+      main.appendChild(name); main.appendChild(host);
+      var ping = document.createElement('div');
+      ping.className = 'ping';
+      ping.style.cssText = 'flex:none;font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.06);color:#9aa3d0';
+      ping.textContent = s.latency == null ? '—' : s.latency + ' мс';
+      row.appendChild(main); row.appendChild(ping);
+      box.appendChild(row);
+    });
+  }
+
   function render() {
     if (!data) return;
     var heroServers = data.servers || [];
@@ -1403,7 +1438,7 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
       renderDevices();
       $('statusText').textContent = data.account ? 'нужно устройство' : 'нет входа';
       $('statusDot').classList.add('bad');
-      $('statServers').textContent = (data.servers || []).length;
+      renderServerRows(heroServers);
       $('statUpd').textContent = data.interval_min + ' мин';
       return;
     }
@@ -1413,41 +1448,11 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
     $('incyBtn').href = data.incy;
 
     var servers = data.servers || [];
-    $('statServers').textContent = servers.length;
     $('statUpd').textContent = data.interval_min + ' мин';
-    var known = servers.filter(function (s) { return s.latency != null; });
-    if (known.length) {
-      var avg = Math.round(known.reduce(function (a, s) { return a + s.latency; }, 0) / known.length);
-      $('statPing').textContent = avg + ' мс';
-    } else {
-      $('statPing').textContent = '—';
-    }
+    renderServerRows(servers);
 
     $('statusText').textContent = servers.length ? servers.length + ' серверов' : 'нет серверов';
     $('statusDot').classList.toggle('bad', !servers.length);
-
-    var box = $('servers');
-    if (!servers.length) {
-      box.innerHTML = '<div class="empty">Серверы ещё собираются.<br>Загляните через пару минут — список появится сам.</div>';
-    } else {
-      box.innerHTML = '';
-      servers.forEach(function (s) {
-        var row = document.createElement('div'); row.className = 'srv';
-        var main = document.createElement('div'); main.className = 'srv-main';
-        var name = document.createElement('div'); name.className = 'srv-name';
-        if (s.best) { var b = document.createElement('span'); b.className = 'best'; b.textContent = 'ЛУЧШИЙ'; name.appendChild(b); }
-        name.appendChild(document.createTextNode(s.name));
-        var host = document.createElement('div'); host.className = 'srv-host';
-        host.textContent = s.scheme.toUpperCase() + ' · ' + s.host + ':' + s.port;
-        main.appendChild(name); main.appendChild(host);
-        var ping = document.createElement('div');
-        ping.className = 'ping';
-        ping.style.cssText = 'flex:none;font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.06);color:#9aa3d0';
-        ping.textContent = s.latency == null ? '—' : s.latency + ' мс';
-        row.appendChild(main); row.appendChild(ping);
-        box.appendChild(row);
-      });
-    }
 
     $('footer').textContent = 'Временный режим Cloudflare · без проверки пинга · обновление каждые ' + data.interval_min + ' мин';
     renderDevices();
