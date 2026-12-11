@@ -77,6 +77,9 @@
     transition:transform .12s ease, background .12s ease}
   .icon-btn:active{transform:scale(.94);background:rgba(255,255,255,.12)}
   .hint{margin-top:10px;font-size:12px;color:var(--muted);line-height:1.5}
+  .notice{margin-top:14px;padding:12px 14px;border-radius:16px;background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.32);font-size:12px;line-height:1.5}
+  .notice b{display:block;margin-bottom:4px;color:var(--warn)}
+  .notice p{margin:0;color:var(--muted)}
 
   .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
   .btn{display:flex;align-items:center;justify-content:center;gap:8px;height:50px;border-radius:16px;
@@ -135,10 +138,14 @@
 
   /* ---- art, backgrounds and surface effects ---- */
   body::after{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;
-    background:url('/art/bg.webp') center 16%/cover no-repeat;opacity:.19;
-    filter:saturate(.9) blur(1.5px);
-    -webkit-mask-image:linear-gradient(180deg,#000 0%,rgba(0,0,0,.6) 52%,transparent 100%);
-    mask-image:linear-gradient(180deg,#000 0%,rgba(0,0,0,.6) 52%,transparent 100%)}
+    background:
+      linear-gradient(180deg,rgba(7,7,22,.72) 0%,rgba(7,7,22,.55) 38%,rgba(7,7,22,.86) 100%),
+      url('/art/app-bg.webp') center 30%/cover no-repeat;
+    filter:saturate(1.05)}
+  body.theme-premium::after{
+    background:
+      linear-gradient(180deg,rgba(18,4,12,.72) 0%,rgba(18,4,12,.52) 40%,rgba(12,3,8,.88) 100%),
+      url('/art/premium-bg.webp') center 28%/cover no-repeat}
   html::after{content:"";position:fixed;inset:0;z-index:6;pointer-events:none;opacity:.045;mix-blend-mode:overlay;
     background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E")}
   .logo{background-image:url('/art/avatar.webp');background-size:cover;background-position:50% 38%;
@@ -148,7 +155,7 @@
     min-height:236px;margin-bottom:14px;border-radius:26px;border:1px solid rgba(192,132,252,.3);
     background:linear-gradient(130deg,#1b1042 0%,#2a1060 46%,#0b0820 100%);
     box-shadow:0 22px 56px rgba(3,4,18,.65),inset 0 1px 0 rgba(255,255,255,.12)}
-  .hero-bg{position:absolute;inset:0;z-index:0;background:url('/art/bg.webp') center 20%/cover no-repeat;
+  .hero-bg{position:absolute;inset:0;z-index:0;background:url('/art/app-bg.webp') center 20%/cover no-repeat;
     opacity:.5;transform:scale(1.08);filter:blur(7px) saturate(1.05)}
   .hero::before{content:"";position:absolute;inset:0;z-index:1;
     background:linear-gradient(90deg,rgba(9,6,28,.95) 0%,rgba(11,7,32,.74) 44%,rgba(11,7,32,.04) 74%),
@@ -252,13 +259,65 @@
   .sheet[hidden]{display:none}
   .sheet-backdrop{position:absolute;inset:0;background:rgba(3,4,14,.74);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
   .sheet-card{position:relative;width:100%;max-width:360px;overflow:hidden;padding:22px;border-radius:26px;
-    background:linear-gradient(160deg,#2a0710,#180409);border:1px solid rgba(212,175,55,.4);
+    background:
+      linear-gradient(160deg,rgba(24,6,14,.82),rgba(12,3,8,.9)),
+      url('/art/premium-bg.webp') center 30%/cover no-repeat;
+    border:1px solid rgba(212,175,55,.4);
     box-shadow:0 30px 80px rgba(0,0,0,.6)}
   .sheet-art{position:absolute;right:-26px;top:-12px;height:190px;opacity:.5;filter:blur(.3px);pointer-events:none}
   .sheet-card h2{position:relative;z-index:1;margin:8px 0 6px;font-size:22px;line-height:1.1;color:#fff4e0}
   .sheet-card p{position:relative;z-index:1;margin:0;max-width:78%;font-size:12.5px;line-height:1.55;color:#e6c9c9}
   .sheet-card .btn{position:relative;z-index:1;margin-top:16px}
   .toast{bottom:96px}
+/* ---- дашборд подписок ---- */
+.subcards{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.subcards::-webkit-scrollbar{display:none}
+.subcard{position:relative;flex:0 0 100%;scroll-snap-align:center;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;
+min-height:184px;padding:16px;border-radius:26px;border:1px solid rgba(255,255,255,.16);cursor:pointer;
+background:#1a0a3a url('/art/free-card.webp') center/cover no-repeat;
+box-shadow:0 22px 48px rgba(20,8,48,.45),inset 0 1px 0 rgba(255,255,255,.24);transition:transform .16s ease}
+.subcard:active{transform:scale(.985)}
+.subcard.pre{background:#18040c url('/art/premium-card.webp') center/cover no-repeat;border-color:rgba(212,175,55,.36);
+box-shadow:0 22px 48px rgba(20,3,8,.55),inset 0 1px 0 rgba(255,215,130,.18)}
+.sub-art{position:absolute;right:-12px;bottom:0;z-index:0;height:100%;width:auto;max-width:64%;object-fit:cover;object-position:top center;pointer-events:none;
+-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 40%);mask-image:linear-gradient(90deg,transparent 0%,#000 40%)}
+.subcard::after{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;
+background:linear-gradient(90deg,rgba(8,4,24,.82) 0%,rgba(8,4,24,.42) 38%,rgba(8,4,24,.06) 72%),
+linear-gradient(0deg,rgba(8,4,24,.72) 0%,rgba(8,4,24,0) 42%)}
+.subcard.pre::after{background:linear-gradient(90deg,rgba(12,3,8,.82) 0%,rgba(12,3,8,.4) 38%,rgba(12,3,8,.06) 72%),
+linear-gradient(0deg,rgba(12,3,8,.72) 0%,rgba(12,3,8,0) 42%)}
+.sub-rings{position:absolute;right:-48px;top:-44px;z-index:0;width:196px;height:196px;border-radius:50%;pointer-events:none;
+border:1px solid rgba(255,255,255,.18);box-shadow:0 0 0 24px rgba(255,255,255,.06),0 0 0 58px rgba(255,255,255,.045)}
+.sub-badge{position:relative;z-index:1;align-self:flex-start;display:inline-flex;align-items:center;gap:6px;padding:5px 10px;
+border-radius:999px;background:rgba(6,8,24,.28);font-size:10.5px;font-weight:700;letter-spacing:.01em}
+.sub-badge i{width:6px;height:6px;border-radius:50%;background:#4ade80;box-shadow:0 0 0 3px rgba(74,222,128,.22)}
+.sub-badge.gold{background:rgba(212,175,55,.16);color:#f3d98b}
+.sub-days{position:relative;z-index:1;display:flex;align-items:baseline;gap:8px;margin-top:14px}
+.sub-days b{font-size:40px;line-height:.95;font-weight:800;letter-spacing:-.03em}
+.sub-days span{font-size:12.5px;font-weight:600;opacity:.92}
+.sub-until{position:relative;z-index:1;margin-top:3px;font-size:11.5px;opacity:.85}
+.sub-foot{position:relative;z-index:1;display:flex;justify-content:space-between;gap:12px;margin-top:auto;padding-top:16px}
+.sub-foot div{display:flex;flex-direction:column;gap:2px}
+.sub-foot span{font-size:10px;opacity:.78}
+.sub-foot b{font-size:13px;font-weight:700}
+.sub-foot .sub-right{align-items:flex-end;text-align:right;padding:6px 10px;border-radius:14px;
+background:rgba(6,8,24,.34);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.sub-name{position:relative;z-index:1;margin-top:8px;font-size:10px;letter-spacing:.08em;text-transform:uppercase;opacity:.7}
+.dots{display:flex;justify-content:center;gap:6px;margin:10px 0 0}
+.dots i{width:6px;height:6px;border-radius:999px;background:rgba(255,255,255,.18)}
+.dots i.on{width:18px;background:#a78bfa}
+.card-hint{margin:8px 2px 0;text-align:center;font-size:11px;line-height:1.5;color:var(--muted)}
+.rows{margin-top:18px;border-radius:22px;overflow:hidden;border:1px solid rgba(167,139,250,.18);
+background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02))}
+.row{display:flex;align-items:center;gap:12px;width:100%;padding:14px;border:0;border-top:1px solid rgba(167,139,250,.13);
+background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.row:first-child{border-top:0}
+.row:active{background:rgba(255,255,255,.05)}
+.row-ico{flex:none;display:grid;place-items:center;width:34px;height:34px;border-radius:12px;background:rgba(139,123,255,.16);color:#c4b5fd;font-size:15px}
+.row-main{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.row-main b{font-size:13.5px;font-weight:600}
+.row-main span{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-go{flex:none;color:#8f97c4;font-size:19px;line-height:1}
 </style>
 </head>
 <body>
@@ -269,17 +328,56 @@
   </header>
 
   <section class="tab active" id="tab-home">
-    <section class="hero" aria-label="Noyume VPN — waifu edition">
-      <div class="hero-bg"></div>
-      <div class="hero-aura"></div>
-      <img class="hero-art" src="/art/character.webp" alt="">
-      <div class="hero-copy">
-        <span class="hero-tag">Noyume · Waifu edition</span>
-        <h1>VPN<br>с характером</h1>
-        <p><span class="hero-dot"></span><span id="heroMeta">Серверы проверяются…</span></p>
-      </div>
-    </section>
+    <div class="subcards" id="subCards">
+      <article class="subcard" id="cardFree" role="button" tabindex="0" aria-label="Открыть Free VPN">
+        <img class="sub-art" src="/art/free-cover.webp" alt="" onerror="this.onerror=null;this.src='/art/character.webp'">
+        <div class="sub-rings"></div>
+        <span class="sub-badge" id="freeBadge"><i></i>Подписка активна</span>
+        <div class="sub-days"><b id="freeDays">∞</b><span id="freeDaysCap">бесплатно</span></div>
+        <div class="sub-until" id="freeUntil">Бессрочный доступ</div>
+        <div class="sub-foot">
+          <div><span>Устройства</span><b id="freeDevices">— из 1</b></div>
+          <div class="sub-right"><span>Трафик</span><b>Безлимит</b></div>
+        </div>
+        <div class="sub-name">Free VPN · общие серверы</div>
+      </article>
+      <article class="subcard pre" id="cardPremium" role="button" tabindex="0" aria-label="Premium — скоро">
+        <img class="sub-art" src="/art/premium-cover.webp" alt="" onerror="this.onerror=null;this.src='/art/demon.webp'">
+        <div class="sub-rings"></div>
+        <span class="sub-badge gold">Скоро</span>
+        <div class="sub-days"><b>Premium</b></div>
+        <div class="sub-until">Свои серверы · отдельная подписка</div>
+        <div class="sub-foot">
+          <div><span>Устройства</span><b>—</b></div>
+          <div class="sub-right"><span>Трафик</span><b>—</b></div>
+        </div>
+        <div class="sub-name">Premium VPN</div>
+      </article>
+    </div>
+    <div class="dots" id="cardDots"><i class="on"></i><i></i></div>
+    <p class="card-hint">Нажмите на карту — откроется подписка: ссылка, QR и устройства.</p>
 
+    <div class="rows">
+      <button class="row" id="rowConnect" type="button">
+        <span class="row-ico">⌁</span>
+        <span class="row-main"><b>Подключение</b><span id="rowConnectSub">Проверяем…</span></span>
+        <span class="row-go">›</span>
+      </button>
+      <button class="row" id="rowPay" type="button">
+        <span class="row-ico">✦</span>
+        <span class="row-main"><b>Оплата и тарифы</b><span id="rowPaySub">Ещё одно устройство — 10 ⭐ на 30 дней</span></span>
+        <span class="row-go">›</span>
+      </button>
+      <button class="row" id="rowPremium" type="button">
+        <span class="row-ico">★</span>
+        <span class="row-main"><b>Premium VPN</b><span>Свои серверы · скоро</span></span>
+        <span class="row-go">›</span>
+      </button>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-free">
+    <div class="section-head"><h2>Free VPN</h2><button id="backSubscriptions">← Подписки</button></div>
     <section class="card">
       <div class="label">Ваша личная ссылка</div>
       <div class="key">
@@ -291,7 +389,11 @@
         <a class="btn primary" id="happBtn" href="#">Добавить в Happ</a>
         <a class="btn ghost" id="incyBtn" href="#">Добавить в Incy</a>
       </div>
-      <div class="hint">Ссылка одна и навсегда: она привязана к вашему аккаунту и не меняется. Серверы внутри обновляются автоматически — приложение подхватит их само.</div>
+      <div class="hint">Ссылка привязана к аккаунту и не меняется. Одно устройство бесплатно: ссылка работает на первом устройстве, которое её открыло. Серверы внутри обновляются автоматически.</div>
+      <div class="notice">
+        <b>Бесплатные серверы общие</b>
+        <p>Не входите через них в банки, Госуслуги и другие важные сайты. Это может быть небезопасно. Для серфинга в интернете и YouTube они подходят.</p>
+      </div>
       <button class="sub-servers" id="showServers" type="button">
         <span><b id="subServerCount">—</b> <span id="subServerWord">серверов</span> в подписке</span>
         <span class="sub-servers-go">Список →</span>
@@ -300,11 +402,22 @@
     </section>
 
     <section class="stats">
-      <div class="stat"><b>100</b><span>Мбит/с</span></div>
+      <div class="stat"><b>∞</b><span>трафик</span></div>
       <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
       <div class="stat"><b id="statChecked">—</b><span>проверено</span></div>
     </section>
 
+    <div class="section-head"><h2>Серверы подписки</h2><button id="refreshBtn">Обновить</button></div>
+    <div class="servers" id="servers"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+  </section>
+
+  <section class="tab" id="tab-servers">
+    <div class="section-head"><h2>Подписки</h2></div>
+    <section class="card">
+      <div class="label">Бесплатная подписка</div><div class="who">Free VPN</div>
+      <div class="hint">Общие серверы · одно устройство бесплатно</div>
+      <button class="btn primary" id="openFree" type="button" style="margin-top:12px">Открыть подписку →</button>
+    </section>
     <section class="premium" id="premiumCard" role="button" tabindex="0" aria-label="Premium — скоро">
       <div class="premium-copy">
         <span class="premium-tag">Premium · скоро</span>
@@ -314,16 +427,6 @@
       </div>
       <img class="premium-art" src="/art/demon.webp" alt="">
     </section>
-  </section>
-
-  <section class="tab" id="tab-servers">
-    <div class="section-head">
-      <h2>Серверы подписки</h2>
-      <button id="refreshBtn">Обновить</button>
-    </div>
-    <div class="servers" id="servers">
-      <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
-    </div>
   </section>
 
   <section class="tab" id="tab-profile">
@@ -342,9 +445,11 @@
   <section class="tab" id="tab-help">
     <section class="card">
       <div class="label">Помощь</div>
-      <details class="faq"><summary>Как добавить подписку?</summary><p>Скопируйте ссылку на главной или нажмите «Добавить в Happ». Ссылка одна и не меняется.</p></details>
+      <details class="faq"><summary>Сколько устройств можно подключить?</summary><p>Одно бесплатно. Ещё одно — 10 ⭐ Telegram на 30 дней. Ссылка работает на одном устройстве: на втором откройте приложение и подключите его отдельно.</p></details>
+      <details class="faq"><summary>Как добавить подписку?</summary><p>Откройте Free VPN в разделе «Подписки» и скопируйте ссылку или нажмите «Добавить в Happ». Ссылка одна и не меняется.</p></details>
       <details class="faq"><summary>Почему список серверов меняется?</summary><p>Публичные серверы живут недолго. Ссылка остаётся одной, а серверы внутри обновляются сами.</p></details>
       <details class="faq"><summary>Что такое Premium?</summary><p>Это свои серверы. Пока они не готовы — все серверы бесплатны.</p></details>
+      <details class="faq"><summary>Какая скорость у бесплатных серверов?</summary><p>Точную скорость назвать нельзя: бесплатные серверы общие, и скорость зависит от сервера и от того, сколько людей им пользуется. Когда появятся серверы Premium, у них будет заявленная скорость.</p></details>
       <details class="faq"><summary>Почему у серверов нет пинга?</summary><p>Сейчас серверы идут через временный режим Cloudflare, поэтому пинг не проверяется. Когда проверка включится, цвет будет подсказывать скорость: зелёный — быстрый, жёлтый — средний, красный — медленный.</p></details>
       <a class="btn ghost" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Поддержка в Telegram</a>
     </section>
@@ -360,7 +465,7 @@
   </button>
   <button type="button" data-tab="servers">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
-    <span>Серверы</span>
+    <span>Подписки</span>
   </button>
   <button type="button" data-tab="profile">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>
@@ -371,6 +476,17 @@
     <span>Помощь</span>
   </button>
 </nav>
+
+<div class="sheet" id="paySheet" hidden>
+  <div class="sheet-backdrop" id="payBackdrop"></div>
+  <div class="sheet-card" role="dialog" aria-modal="true">
+    <span class="premium-tag">Оплата и тарифы</span>
+    <h2>Ещё одно устройство</h2>
+    <p>Одно устройство бесплатно. Каждое следующее — 10 ⭐ Telegram на 30 дней. Оформить можно в боте.</p>
+    <a class="btn primary" href="https://t.me/noyume_vpn_bot" style="display:block;text-align:center;text-decoration:none">Открыть бота</a>
+    <button class="btn ghost" id="payClose" type="button">Закрыть</button>
+  </div>
+</div>
 
 <div class="sheet" id="premiumSheet" hidden>
   <div class="sheet-backdrop" id="premiumBackdrop"></div>
@@ -427,21 +543,39 @@
   function showTab(name) {
     document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('active', s.id === 'tab-' + name));
     tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    document.body.classList.toggle('theme-premium', false);
     window.scrollTo(0, 0);
   }
   tabs.forEach((b) => b.addEventListener('click', () => { haptic('light'); showTab(b.dataset.tab); }));
-  $('showServers').addEventListener('click', () => { haptic('light'); showTab('servers'); });
+  $('showServers').addEventListener('click', () => { haptic('light'); $('servers').scrollIntoView({ behavior: 'smooth' }); });
+  $('openFree').addEventListener('click', () => showTab('free'));
+  $('backSubscriptions').addEventListener('click', () => showTab('servers'));
+  const openFreeTab = () => { haptic('light'); showTab('free'); };
+  $('cardFree').addEventListener('click', openFreeTab);
+  $('cardFree').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFreeTab(); } });
+  $('rowConnect').addEventListener('click', openFreeTab);
+  $('cardPremium').addEventListener('click', () => openPremium());
+  $('cardPremium').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPremium(); } });
+  $('rowPremium').addEventListener('click', () => openPremium());
+  const paySheet = $('paySheet');
+  $('rowPay').addEventListener('click', () => { haptic('light'); paySheet.hidden = false; });
+  $('payClose').addEventListener('click', () => { paySheet.hidden = true; });
+  $('payBackdrop').addEventListener('click', () => { paySheet.hidden = true; });
 
   const sheet = $('premiumSheet');
-  const openPremium = () => { sheet.hidden = false; haptic('light'); };
-  const closePremium = () => { sheet.hidden = true; };
+  const openPremium = () => { sheet.hidden = false; document.body.classList.add('theme-premium'); haptic('light'); };
+  const closePremium = () => { sheet.hidden = true; document.body.classList.remove('theme-premium'); };
   $('premiumCard').addEventListener('click', openPremium);
   $('premiumCard').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPremium(); }
   });
   $('premiumClose').addEventListener('click', closePremium);
   $('premiumBackdrop').addEventListener('click', closePremium);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !sheet.hidden) closePremium(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!sheet.hidden) closePremium();
+    if (!paySheet.hidden) paySheet.hidden = true;
+  });
 
   function pingClass(ms) { return ms == null ? 'na' : ms < 180 ? '' : ms < 450 ? 'mid' : 'slow'; }
   function serversWord(n) {
@@ -451,10 +585,36 @@
     return 'серверов';
   }
 
+  function renderHome(alive) {
+    const d = data.devices;
+    const active = Boolean(data.subscription_url);
+    const used = d ? d.used : active ? 1 : 0;
+    const limit = d ? d.limit : 1;
+    $('freeBadge').innerHTML = active
+      ? '<i></i>Подписка активна'
+      : data.account ? '<i></i>Нужно устройство' : '<i></i>Нет входа';
+    $('freeDevices').textContent = active ? used + ' из ' + limit : '— из ' + limit;
+    $('rowConnectSub').textContent = active
+      ? 'Подключено ' + used + ' из ' + limit + ' · ' + alive + ' ' + serversWord(alive)
+      : data.account ? 'Устройство не подключено' : 'Войдите через Telegram';
+    if (data.price) $('rowPaySub').textContent = 'Ещё одно устройство — ' + data.price.stars + ' ⭐ на ' + data.price.days + ' дней';
+    const paidUntil = d && d.paid_until;
+    if (paidUntil) {
+      const days = Math.max(0, Math.ceil((new Date(paidUntil).getTime() - Date.now()) / 86400000));
+      $('freeDays').textContent = days;
+      $('freeDaysCap').textContent = 'дней на доп. слоте';
+      $('freeUntil').textContent = 'доп. слот до ' + new Date(paidUntil).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+    } else {
+      $('freeDays').textContent = '∞';
+      $('freeDaysCap').textContent = 'бесплатно';
+      $('freeUntil').textContent = 'Бессрочный доступ';
+    }
+  }
+
   function render() {
     if (!data) return;
     const liveServers = data.servers || [];
-    $('heroMeta').textContent = liveServers.length ? liveServers.length + ' ' + serversWord(liveServers.length) + ' в подписке' : 'Серверы проверяются…';
+    renderHome(liveServers.length);
     $('subServerCount').textContent = liveServers.length;
     $('subServerWord').textContent = serversWord(liveServers.length);
     $('profServers').textContent = liveServers.length;
