@@ -270,7 +270,7 @@
   .sheet-card .btn{position:relative;z-index:1;margin-top:16px}
   .toast{bottom:96px}
 /* ---- дашборд подписок ---- */
-.subcards{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.subcards{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x proximity;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
 .subcards::-webkit-scrollbar{display:none}
 .subcard{position:relative;flex:0 0 100%;scroll-snap-align:center;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;
 min-height:184px;padding:16px;border-radius:26px;border:1px solid rgba(255,255,255,.16);cursor:pointer;
@@ -585,12 +585,28 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
       ? 'Нажмите на карту — откроется подписка: ссылка, QR и устройства.'
       : 'Premium появится позже — свои серверы и отдельная подписка.';
   }
-  subCards.addEventListener('scroll', syncCards, { passive: true });
+  // Плавное доведение: после паузы в свайпе карусель мягко доезжает
+  // до ближайшей карты, а не дёргается обязательным снапом.
+  let settleTimer = null;
+  function settleCards() {
+    const cards = subCards.children;
+    if (!cards.length) return;
+    const step = cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : cards[0].offsetWidth;
+    if (!step) return;
+    const max = subCards.scrollWidth - subCards.clientWidth;
+    const target = Math.max(0, Math.min(max, Math.round(subCards.scrollLeft / step) * step));
+    if (Math.abs(subCards.scrollLeft - target) > 2) subCards.scrollTo({ left: target, behavior: 'smooth' });
+  }
+  subCards.addEventListener('scroll', () => {
+    syncCards();
+    if (settleTimer) clearTimeout(settleTimer);
+    settleTimer = setTimeout(settleCards, 160);
+  }, { passive: true });
   syncCards();
   // Раскладка и восстановление скролла браузером могут догнать скрипт:
   // пересинхронизируем после полной загрузки и чуть позже.
-  window.addEventListener('load', syncCards);
-  setTimeout(syncCards, 400);
+  window.addEventListener('load', () => { syncCards(); settleCards(); });
+  setTimeout(() => { syncCards(); settleCards(); }, 400);
   $('payClose').addEventListener('click', () => { paySheet.hidden = true; });
   $('payBackdrop').addEventListener('click', () => { paySheet.hidden = true; });
 

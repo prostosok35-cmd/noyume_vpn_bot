@@ -1227,7 +1227,7 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 .sheet-card .btn{position:relative;z-index:1;margin-top:16px}
 .toast{bottom:96px}
 /* ---- дашборд подписок ---- */
-.subcards{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.subcards{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x proximity;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
 .subcards::-webkit-scrollbar{display:none}
 .subcard{position:relative;flex:0 0 100%;scroll-snap-align:center;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;
 min-height:184px;padding:16px;border-radius:26px;border:1px solid rgba(255,255,255,.16);cursor:pointer;
@@ -1363,6 +1363,14 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 <a class="btn primary" id="botLink" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Открыть бота</a>
 <button class="btn primary" id="restoreBtn" type="button" style="display:none;margin-top:12px">Подключить это устройство</button>
 </section>
+<section class="card" id="devicesCard" style="display:none;margin-top:14px">
+<div class="label">Аккаунт и устройства</div>
+<div class="who" id="who">—</div>
+<div class="dev-count" id="devCount">—</div>
+<div class="dev-list" id="devList"></div>
+<button class="btn primary buy-btn" id="buyBtn" type="button">Добавить устройство · 10 ⭐</button>
+<div class="hint" id="devHint"></div>
+</section>
 <section class="stats">
 <div class="stat"><b>∞</b><span>трафик</span></div>
 <div class="stat"><b id="statPing">—</b><span>средний пинг</span></div>
@@ -1391,15 +1399,7 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 <div class="label">Подписка</div>
 <div class="who">Noyume VPN</div>
 <div class="dev-count">Серверов: <span id="profServers">—</span> · обновление каждые <span id="profInterval">—</span> мин</div>
-<div class="hint">Ссылка привязана к аккаунту Telegram. Серверы внутри обновляются автоматически.</div>
-</section>
-<section class="card" id="devicesCard" style="display:none;margin-top:14px">
-<div class="label">Аккаунт и устройства</div>
-<div class="who" id="who">—</div>
-<div class="dev-count" id="devCount">—</div>
-<div class="dev-list" id="devList"></div>
-<button class="btn primary buy-btn" id="buyBtn" type="button">Добавить устройство · 10 ⭐</button>
-<div class="hint" id="devHint"></div>
+<div class="hint">Ссылка привязана к аккаунту Telegram. Серверы внутри обновляются автоматически. Устройства и покупка слотов — на вкладке Free VPN.</div>
 </section>
 </section>
 <section class="tab" id="tab-help">
@@ -1537,12 +1537,28 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
       ? 'Нажмите на карту — откроется подписка: ссылка, QR и устройства.'
       : 'Premium появится позже — свои серверы и отдельная подписка.';
   }
-  subCards.addEventListener('scroll', syncCards, { passive: true });
+  // Плавное доведение: после паузы в свайпе карусель мягко доезжает
+  // до ближайшей карты, а не дёргается обязательным снапом.
+  var settleTimer = null;
+  function settleCards() {
+    var cards = subCards.children;
+    if (!cards.length) return;
+    var step = cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : cards[0].offsetWidth;
+    if (!step) return;
+    var max = subCards.scrollWidth - subCards.clientWidth;
+    var target = Math.max(0, Math.min(max, Math.round(subCards.scrollLeft / step) * step));
+    if (Math.abs(subCards.scrollLeft - target) > 2) subCards.scrollTo({ left: target, behavior: 'smooth' });
+  }
+  subCards.addEventListener('scroll', function () {
+    syncCards();
+    if (settleTimer) clearTimeout(settleTimer);
+    settleTimer = setTimeout(settleCards, 160);
+  }, { passive: true });
   syncCards();
   // Раскладка и восстановление скролла браузером могут догнать скрипт:
   // пересинхронизируем после полной загрузки и чуть позже.
-  window.addEventListener('load', syncCards);
-  setTimeout(syncCards, 400);
+  window.addEventListener('load', function () { syncCards(); settleCards(); });
+  setTimeout(function () { syncCards(); settleCards(); }, 400);
 
   var sheet = $('premiumSheet');
   function openPremium() { sheet.hidden = false; document.body.classList.add('theme-premium'); haptic('light'); }
