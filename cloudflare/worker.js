@@ -1311,9 +1311,9 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 </article>
 </div>
 <div class="dots" id="cardDots"><i class="on"></i><i></i></div>
-<p class="card-hint">Нажмите на карту — откроется подписка: ссылка, QR и устройства.</p>
+<p class="card-hint" id="cardHint">Нажмите на карту — откроется подписка: ссылка, QR и устройства.</p>
 
-<div class="rows">
+<div class="rows" id="rowsFree">
 <button class="row" id="rowConnect" type="button">
 <span class="row-ico">⌁</span>
 <span class="row-main"><b>Подключение</b><span id="rowConnectSub">Проверяем…</span></span>
@@ -1324,6 +1324,8 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 <span class="row-main"><b>Оплата и тарифы</b><span id="rowPaySub">Ещё одно устройство — 10 ⭐ на 30 дней</span></span>
 <span class="row-go">›</span>
 </button>
+</div>
+<div class="rows" id="rowsPremium" hidden>
 <button class="row" id="rowPremium" type="button">
 <span class="row-ico">★</span>
 <span class="row-main"><b>Premium VPN</b><span>Свои серверы · скоро</span></span>
@@ -1511,6 +1513,36 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
     var card = $('devicesCard');
     if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
+
+  // Полоска-индикатор и строки под картами следуют за видимой картой:
+  // 0 — Free (подключение, оплата 10 ⭐), 1 — Premium (только Premium-строка).
+  var subCards = $('subCards');
+  var cardDots = Array.prototype.slice.call($('cardDots').children);
+  var currentCard = -1;
+  function cardIndex() {
+    var cards = subCards.children;
+    if (!cards.length) return 0;
+    var step = cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : cards[0].offsetWidth;
+    if (!step) return 0;
+    return Math.max(0, Math.min(cardDots.length - 1, Math.round(subCards.scrollLeft / step)));
+  }
+  function syncCards() {
+    var i = cardIndex();
+    if (i === currentCard) return;
+    currentCard = i;
+    cardDots.forEach(function (dot, k) { dot.classList.toggle('on', k === i); });
+    $('rowsFree').hidden = i !== 0;
+    $('rowsPremium').hidden = i !== 1;
+    $('cardHint').textContent = i === 0
+      ? 'Нажмите на карту — откроется подписка: ссылка, QR и устройства.'
+      : 'Premium появится позже — свои серверы и отдельная подписка.';
+  }
+  subCards.addEventListener('scroll', syncCards, { passive: true });
+  syncCards();
+  // Раскладка и восстановление скролла браузером могут догнать скрипт:
+  // пересинхронизируем после полной загрузки и чуть позже.
+  window.addEventListener('load', syncCards);
+  setTimeout(syncCards, 400);
 
   var sheet = $('premiumSheet');
   function openPremium() { sheet.hidden = false; document.body.classList.add('theme-premium'); haptic('light'); }
