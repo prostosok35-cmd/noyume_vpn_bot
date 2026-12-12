@@ -1261,7 +1261,8 @@ border-radius:999px;background:rgba(6,8,24,.28);font-size:10.5px;font-weight:700
 background:rgba(6,8,24,.34);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .sub-name{position:relative;z-index:1;margin-top:8px;font-size:10px;letter-spacing:.08em;text-transform:uppercase;opacity:.7}
 .dots{display:flex;justify-content:center;gap:6px;margin:10px 0 0}
-.dots i{width:6px;height:6px;border-radius:999px;background:rgba(255,255,255,.18)}
+.dots i{position:relative;width:6px;height:6px;border-radius:999px;background:rgba(255,255,255,.18);cursor:pointer}
+.dots i::after{content:"";position:absolute;inset:-8px}
 .dots i.on{width:18px;background:#a78bfa}
 .card-hint{margin:8px 2px 0;text-align:center;font-size:11px;line-height:1.5;color:var(--muted)}
 .rows{margin-top:18px;border-radius:22px;overflow:hidden;border:1px solid rgba(167,139,250,.18);
@@ -1519,6 +1520,13 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
   var subCards = $('subCards');
   var cardDots = Array.prototype.slice.call($('cardDots').children);
   var currentCard = -1;
+  var cardMemKey = 'noyume_subcard';
+  var startCard = 0, startupGuard = true;
+  function saveCardMem(i) { if (startupGuard && i !== startCard) return; try { localStorage.setItem(cardMemKey, String(i)); } catch (e) {} }
+  function loadCardMem() { try { return parseInt(localStorage.getItem(cardMemKey), 10); } catch (e) { return NaN; } }
+  // Читаем последнюю карту до первого syncCards — иначе он затрёт сохранение нулём.
+  startCard = loadCardMem();
+  if (startCard !== 1) startCard = 0;
   function cardIndex() {
     var cards = subCards.children;
     if (!cards.length) return 0;
@@ -1530,6 +1538,7 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
     var i = cardIndex();
     if (i === currentCard) return;
     currentCard = i;
+    saveCardMem(i);
     cardDots.forEach(function (dot, k) { dot.classList.toggle('on', k === i); });
     $('rowsFree').hidden = i !== 0;
     $('rowsPremium').hidden = i !== 1;
@@ -1568,11 +1577,33 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
     settling = false;
     if (settleTimer) clearTimeout(settleTimer);
   }, { passive: true });
+  // Клик по точкам: карусель плавно едет к выбранной карте. На ПК мышью
+  // свайпа нет — точки остаются способом листать карусель.
+  cardDots.forEach(function (dot, k) {
+    dot.addEventListener('click', function () {
+      var step = cardStep();
+      if (!step) return;
+      haptic('light');
+      subCards.scrollTo({ left: Math.min(k * step, subCards.scrollWidth - subCards.clientWidth), behavior: 'smooth' });
+    });
+  });
   syncCards();
+  // Открываем последнюю карту, которую видел пользователь, а не всегда Free.
+  // Браузер после загрузки сам сбрасывает скролл контейнера — отключаем это
+  // и повторно применяем сохранённую карту на загрузке и через 400 мс.
+  try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (e) {}
+  function applyStartCard() {
+    if (!startCard) return;
+    var st = cardStep();
+    if (st) subCards.scrollLeft = Math.min(startCard * st, subCards.scrollWidth - subCards.clientWidth);
+  }
+  applyStartCard();
+  syncCards();
+  setTimeout(function () { startupGuard = false; }, 800);
   // Раскладка и восстановление скролла браузером могут догнать скрипт:
   // пересинхронизируем после полной загрузки и чуть позже.
-  window.addEventListener('load', function () { syncCards(); settleCards(); });
-  setTimeout(function () { syncCards(); settleCards(); }, 400);
+  window.addEventListener('load', function () { applyStartCard(); syncCards(); settleCards(); });
+  setTimeout(function () { applyStartCard(); syncCards(); settleCards(); }, 400);
 
   var sheet = $('premiumSheet');
   function openPremium() { sheet.hidden = false; document.body.classList.add('theme-premium'); haptic('light'); }
