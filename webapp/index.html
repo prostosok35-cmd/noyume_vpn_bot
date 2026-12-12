@@ -531,7 +531,9 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
   {
     const names = { android: 'Android', ios: 'iPhone', tdesktop: 'Компьютер', macos: 'Mac', web: 'Браузер', weba: 'Браузер', webk: 'Браузер' };
     const platform = tg && tg.platform ? String(tg.platform) : '';
-    headers['X-Device-Name'] = names[platform] || (platform ? platform.slice(0, 20) : 'Браузер');
+    // fetch принимает в заголовках только латиницу: кириллица на ПК
+    // ломает все запросы («non ISO-8859-1 code point»), поэтому кодируем.
+    headers['X-Device-Name'] = encodeURIComponent(names[platform] || (platform ? platform.slice(0, 20) : 'Браузер'));
   }
   let data = null;
 

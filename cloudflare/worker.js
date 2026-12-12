@@ -552,7 +552,9 @@ function deviceId(request) {
 
 /** Понятная подпись устройства: «iPhone», «Android», «Desktop» от Telegram. */
 function deviceLabel(request) {
-  const raw = (request.headers.get("X-Device-Name") || "").trim();
+  // Страница кодирует имя (encodeURIComponent): в заголовке только латиница.
+  let raw = (request.headers.get("X-Device-Name") || "").trim();
+  try { raw = decodeURIComponent(raw); } catch (e) {}
   // Буквы любых алфавитов: страница присылает «Компьютер»/«Браузер».
   return /^[\p{L}\p{N} .()\-]{1,40}$/u.test(raw) ? raw : "";
 }
@@ -1471,7 +1473,9 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
   headers['X-Device-Name'] = (function () {
     var names = { android: 'Android', ios: 'iPhone', tdesktop: 'Компьютер', macos: 'Mac', web: 'Браузер', weba: 'Браузер', webk: 'Браузер' };
     var platform = tg && tg.platform ? String(tg.platform) : '';
-    return names[platform] || (platform ? platform.slice(0, 20) : 'Браузер');
+    // fetch принимает в заголовках только латиницу: кириллица на ПК
+    // ломает все запросы («non ISO-8859-1 code point»), поэтому кодируем.
+    return encodeURIComponent(names[platform] || (platform ? platform.slice(0, 20) : 'Браузер'));
   })();
   var data = null;
   // Один раз после удаления текущего устройства: явный запрос на новую привязку.
