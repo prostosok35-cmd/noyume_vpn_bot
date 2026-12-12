@@ -1227,9 +1227,9 @@ box-shadow:0 30px 80px rgba(0,0,0,.6)}
 .sheet-card .btn{position:relative;z-index:1;margin-top:16px}
 .toast{bottom:96px}
 /* ---- дашборд подписок ---- */
-.subcards{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x proximity;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.subcards{display:flex;gap:12px;overflow-x:auto;margin:0 -2px;padding:2px 2px 4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
 .subcards::-webkit-scrollbar{display:none}
-.subcard{position:relative;flex:0 0 100%;scroll-snap-align:center;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;
+.subcard{position:relative;flex:0 0 100%;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;
 min-height:184px;padding:16px;border-radius:26px;border:1px solid rgba(255,255,255,.16);cursor:pointer;
 background:#1a0a3a url('/art/free-card.webp') center/cover no-repeat;
 box-shadow:0 22px 48px rgba(20,8,48,.45),inset 0 1px 0 rgba(255,255,255,.24);transition:transform .16s ease}
@@ -1537,22 +1537,36 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
       ? 'Нажмите на карту — откроется подписка: ссылка, QR и устройства.'
       : 'Premium появится позже — свои серверы и отдельная подписка.';
   }
-  // Плавное доведение: после паузы в свайпе карусель мягко доезжает
-  // до ближайшей карты, а не дёргается обязательным снапом.
-  var settleTimer = null;
-  function settleCards() {
+  // Карусель без CSS-снапа: резкий свайп свободно катится (браузер не дёргает
+  // его принудительным прыжком), а после остановки карусель мягко доезжает
+  // ровно до ближайшей карты — без наложения двух карт и кривых позиций.
+  var settleTimer = null, settling = false;
+  function cardStep() {
     var cards = subCards.children;
-    if (!cards.length) return;
-    var step = cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : cards[0].offsetWidth;
+    if (!cards.length) return 0;
+    return cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : cards[0].offsetWidth;
+  }
+  function settleCards() {
+    var step = cardStep();
     if (!step) return;
     var max = subCards.scrollWidth - subCards.clientWidth;
     var target = Math.max(0, Math.min(max, Math.round(subCards.scrollLeft / step) * step));
-    if (Math.abs(subCards.scrollLeft - target) > 2) subCards.scrollTo({ left: target, behavior: 'smooth' });
+    if (Math.abs(subCards.scrollLeft - target) <= 2) { settling = false; return; }
+    settling = true;
+    subCards.scrollTo({ left: target, behavior: 'smooth' });
+    // Страховка: если короткий доводок не породит событий скролла,
+    // снимаем флаг, чтобы следующий свайп работал как обычно.
+    setTimeout(function () { settling = false; }, 450);
   }
   subCards.addEventListener('scroll', function () {
     syncCards();
+    if (settling) return;
     if (settleTimer) clearTimeout(settleTimer);
-    settleTimer = setTimeout(settleCards, 160);
+    settleTimer = setTimeout(settleCards, 120);
+  }, { passive: true });
+  subCards.addEventListener('touchstart', function () {
+    settling = false;
+    if (settleTimer) clearTimeout(settleTimer);
   }, { passive: true });
   syncCards();
   // Раскладка и восстановление скролла браузером могут догнать скрипт:
