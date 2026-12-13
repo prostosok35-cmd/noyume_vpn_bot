@@ -2237,7 +2237,14 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # отправки. В этом случае поднимаем локальный прокси через конфиг из кеша.
     site_up = False
     if url and token:
-        site_up = await site_reachable(url, token)
+        # Две пробы, а не одна: при включённом VPN сайт открывается через его
+        # HTTP-прокси, и одиночная проба часто попадает в момент переподключения.
+        # Раньше из-за этого прогон решал «сайт закрыт» и шёл без пула.
+        for attempt in range(2):
+            site_up = await site_reachable(url, token, total=15)
+            if site_up or attempt:
+                break
+            await asyncio.sleep(3)
         if not site_up and not args.no_tunnel:
             proxy = control_proxy()
             via = f"даже через прокси {proxy}" if proxy else "напрямую"
@@ -2293,13 +2300,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Шаг 1: текущий пул — его серверы идут первыми и в прежнем порядке.
     # pool_loaded: пул реально прочитан, а не «собираем с нуля» после таймаута.
     pool_loaded = bool(args.fresh)
-    if not args.fresh and not site_up:
-        # Сайт уже признан недоступным (шаг 0, туннель тоже не поднялся):
-        # пул через три таймаута по минуте только съест три минуты прогона.
-        # Собираем с нуля и кладём список в отложку — он дошлётся, когда
-        # путь до сайта откроется.
-        print("пул не запрашиваю — путь до сайта уже проверен и закрыт")
-    elif not args.fresh:
+    if not args.fresh:
         pool_white, pool_regular, pool_loaded = await fetch_pool(
             url, token, scope=args.pool_scope
         )

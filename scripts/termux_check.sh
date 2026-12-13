@@ -80,19 +80,32 @@ with_timeout() {
 }
 
 # HTTP-порт VPN-клиента (v2rayNG — 10809, Hiddify — 12334, Clash — 7890,
-# NekoBox — 2080). Нужен, чтобы сайт, кандидаты и GitHub открывались через
+# NekoBox — 2080; список шире, см. цикл ниже). Нужен, чтобы сайт, кандидаты и GitHub открывались через
 # VPN, пока сам Termux выведен из VPN и проверка идёт напрямую с сети
 # оператора. Задавать руками не обязательно: если порт не задан, ищем
 # слушающий локальный порт сами. Без этого прогон на телефоне кончался
 # «туннель не поднялся» и список не отправлялся.
 if [ -z "${NOYUME_PROXY:-}" ]; then
-  for port in 10809 12334 7890 2080; do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-      NOYUME_PROXY="http://127.0.0.1:$port"
-      export NOYUME_PROXY
-      echo "NOYUME_PROXY не задан — нашёл локальный прокси VPN-клиента: $NOYUME_PROXY"
-      break
+  # Одного «порт слушает» мало: рядом бывают socks-порт и панель клиента, а
+  # HTTP-прокси только один. Поэтому порт проверяется запросом к сайту через
+  # него, и берётся первый, который ответил.
+  for port in 10809 12334 7890 2080 1080 1081 10808 2081 2334 7891 8118 8888 1087 9090; do
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || continue
+    found="http://127.0.0.1:$port"
+    if command -v curl >/dev/null 2>&1; then
+      code=$(curl -s -o /dev/null -m 8 -x "$found" -w '%{http_code}' "$ALIVE_URL" 2>/dev/null)
+      case "$code" in
+        2*|3*|4*) ;;  # прокси ответил (401/403 тоже), значит годен
+        *)
+          echo "порт $port слушает, но как прокси не работает — пробую другой"
+          continue
+          ;;
+      esac
     fi
+    NOYUME_PROXY="$found"
+    export NOYUME_PROXY
+    echo "NOYUME_PROXY не задан — нашёл локальный прокси VPN-клиента: $NOYUME_PROXY"
+    break
   done
 fi
 
