@@ -986,6 +986,11 @@ async def open_site_tunnel(args: argparse.Namespace, url: str, token: str) -> bo
     if not items:
         print("туннель: в кеше нет кандидатов, строить не из чего")
         return False
+    # Порядок туннеля — как у кандидатов на проверку: сначала конфиги,
+    # замаскированные под CDN (домен + ws на 443), потом остальные. Сортировка
+    # стабильная, поэтому пул прошлого прогона (он стоит первым в uris) при
+    # равном классе идёт впереди непроверенного кеша кандидатов.
+    items.sort(key=candidate_key)
     reachable = await prefilter(items[: args.tunnel_pool], 32, 5.0, "туннель")
     if not reachable:
         print("туннель: ни один адрес из кеша не отвечает")
@@ -993,22 +998,30 @@ async def open_site_tunnel(args: argparse.Namespace, url: str, token: str) -> bo
     # Каждая попытка — до 12 с вместо 25: кандидатов немного, и по логу должно
     # быть видно, какие из них пробовали. Туннель нужен только для публикации,
     # а проверка конфигов всё равно идёт напрямую.
+    # Первый вариант — TLS как записан в конфиге. Если задан --tls-retry
+    # (телефон включает chrome-fragment), каждый конфиг получает второй шанс:
+    # на мобильном ТСПУ TCP проходит, а рукопожатие режется, и повтор с другим
+    # отпечатком/фрагментацией возвращает туннель. Без этого прогоны кончались
+    # «туннель не поднялся ни на одном конфиге» при живых в клиенте серверах.
+    variants = ["", args.tls_retry] if args.tls_retry else [""]
     tried = 0
     for item in reachable[: args.tunnel_tries]:
         tried += 1
-        started = await _start_singbox(binary, item["outbound"])
-        if not started:
-            print(f"туннель: {item['host']}:{item['port']} — sing-box не запустился")
-            continue
-        proc, port, tmpdir = started
-        SITE_PROXY = f"http://127.0.0.1:{port}"
-        if await site_reachable(url, token, total=12):
-            _TUNNEL = (proc, tmpdir)
-            print(f"туннель через {item['host']}:{item['port']} — сайт снова доступен")
-            return True
-        SITE_PROXY = None
-        await _stop_singbox(proc, tmpdir)
-        print(f"туннель: {item['host']}:{item['port']} — не пустил")
+        for variant in variants:
+            label = f"{item['host']}:{item['port']}" + (f" ({variant})" if variant else "")
+            started = await _start_singbox(binary, item["outbound"], variant=variant)
+            if not started:
+                print(f"туннель: {label} — sing-box не запустился")
+                continue
+            proc, port, tmpdir = started
+            SITE_PROXY = f"http://127.0.0.1:{port}"
+            if await site_reachable(url, token, total=12):
+                _TUNNEL = (proc, tmpdir)
+                print(f"туннель через {label} — сайт снова доступен")
+                return True
+            SITE_PROXY = None
+            await _stop_singbox(proc, tmpdir)
+            print(f"туннель: {label} — не пустил")
     print(
         f"туннель не поднялся ни на одном конфиге (пробовал {tried} из {len(reachable)})"
     )
@@ -2280,7 +2293,13 @@ async def _run_inner(args: argparse.Namespace) -> int:
     # Шаг 1: текущий пул — его серверы идут первыми и в прежнем порядке.
     # pool_loaded: пул реально прочитан, а не «собираем с нуля» после таймаута.
     pool_loaded = bool(args.fresh)
-    if not args.fresh:
+    if not args.fresh and not site_up:
+        # Сайт уже признан недоступным (шаг 0, туннель тоже не поднялся):
+        # пул через три таймаута по минуте только съест три минуты прогона.
+        # Собираем с нуля и кладём список в отложку — он дошлётся, когда
+        # путь до сайта откроется.
+        print("пул не запрашиваю — путь до сайта уже проверен и закрыт")
+    elif not args.fresh:
         pool_white, pool_regular, pool_loaded = await fetch_pool(
             url, token, scope=args.pool_scope
         )

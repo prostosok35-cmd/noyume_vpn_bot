@@ -12,6 +12,7 @@ from scripts.check_alive import (
     _log_reason,
     alive_line,
     auth_headers,
+    candidate_key,
     check_items,
     exit_label,
     is_mobile,
@@ -291,6 +292,28 @@ class TlsRetryTests(unittest.TestCase):
         )
         self.assertEqual(len(alive), 1)
         self.assertEqual(checker.variants, [None, "chrome-fragment"])
+
+
+class TunnelCandidateOrderTests(unittest.TestCase):
+    """Туннель до сайта: первым пробуем конфиг, замаскированный под CDN.
+
+    На мобильном ТСПУ Reality на голом IP режется первым, а CDN-конфиг
+    (домен + ws + TLS на 443) живёт. Кандидаты туннеля должны идти в том же
+    порядке, что и кандидаты на проверку трафиком.
+    """
+
+    def test_cdn_before_reality_ip(self):
+        cdn = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@cdn.example.com:443"
+            "?security=tls&type=ws&sni=cdn.example.com&path=%2Fws#cdn"
+        )
+        reality_ip = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=reality&type=raw&sni=www.microsoft.com&pbk=k&sid=01#reality"
+        )
+        self.assertIsNotNone(cdn)
+        self.assertIsNotNone(reality_ip)
+        self.assertLess(candidate_key(cdn), candidate_key(reality_ip))
 
 
 if __name__ == "__main__":
