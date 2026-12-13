@@ -670,6 +670,34 @@ def is_reality(item: dict[str, Any]) -> bool:
     return bool(tls.get("reality"))
 
 
+def is_domain(host: str) -> bool:
+    """Домен, а не IP-литерал: в имени есть буквы, двоеточий нет (не IPv6)."""
+    h = str(host or "")
+    return bool(h) and ":" not in h and any(c.isalpha() for c in h)
+
+
+def camo_rank(item: dict[str, Any]) -> int:
+    """0 — маскировка под обычный сайт: домен + ws/grpc/httpupgrade + TLS.
+    1 — всё остальное.
+
+    На мобильном ТСПУ Reality на «голых» IP режется первым — по самому факту
+    «TLS на IP без домена», без всяких волн. Конфиг, который неотличим от
+    захода на CDN-сайт (домен, WebSocket, TLS на 443), проходит чаще всего.
+    В источниках таких конфигов мало (~2%), поэтому без приоритета они
+    проверялись последними и бюджет кончался раньше них.
+    """
+    out = item["outbound"]
+    tls = out.get("tls") or {}
+    transport = (out.get("transport") or {}).get("type") or "tcp"
+    if (
+        tls.get("enabled")
+        and is_domain(str(out.get("server") or ""))
+        and transport in ("ws", "grpc", "httpupgrade", "http")
+    ):
+        return 0
+    return 1
+
+
 def is_mobile(item: dict[str, Any]) -> bool:
     """Оставляем TCP-конфиги на любых портах; UDP не проверяем этим чекером."""
     return item["scheme"] not in UDP_SCHEMES
@@ -717,11 +745,15 @@ def sni_rank(item: dict[str, Any]) -> int:
     return 2
 
 
-def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int, float]:
-    """Зарубежный адрес → 443 → 80 → запасные порты, внутри — SNI, потом
-    Reality, потом задержка.
+def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
+    """Маскировка под CDN → зарубежный адрес → 443 → 80 → запасные порты,
+    внутри — SNI, потом Reality, потом задержка.
 
-    Локация идёт первой: белый список на зарубежном сервере — это и обход
+    Маскировка идёт первой: на мобильном ТСПУ Reality на голых IP режется без
+    всяких волн, а CDN-конфиг живёт. Класса такого в источниках мало, поэтому
+    без приоритета он оставался в хвосте и не доходил до подписки.
+
+    Локация идёт второй: белый список на зарубежном сервере — это и обход
     блокировок, и зарубежный выход, поэтому он выше равного по качеству
     российского адреса.
 
@@ -733,6 +765,7 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int, float]:
     item = entry["parsed"]
     port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
     return (
+        camo_rank(item),
         1 if looks_russian(item) else 0,
         port,
         sni_rank(item),
@@ -741,8 +774,9 @@ def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int, float]:
     )
 
 
-def candidate_key(item: dict[str, Any]) -> tuple[int, int, int, int]:
-    """Порядок проверки кандидатов: 443, SNI из белого списка, не Reality.
+def candidate_key(item: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    """Порядок проверки кандидатов: маскировка под CDN, 443, SNI из белого
+    списка, не Reality.
 
     Бюджет проверок ограничен, а раньше он тратился в порядке источников:
     Reality с произвольным SNI занимал проверки раньше конфигов, которые
@@ -750,9 +784,16 @@ def candidate_key(item: dict[str, Any]) -> tuple[int, int, int, int]:
     ротация внутри групп одинакового качества сохраняется.
     """
     port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
-    # Локация — последней: качество обхода важнее географии, но при равном
-    # качестве первыми проверяются зарубежные адреса (и неопознанные).
-    return (port, sni_rank(item), 0 if is_reality(item) else 1, 1 if looks_russian(item) else 0)
+    # Локация — после маскировки и порта: качество обхода важнее географии,
+    # но при равном качестве первыми проверяются зарубежные адреса
+    # (и неопознанные).
+    return (
+        camo_rank(item),
+        port,
+        sni_rank(item),
+        0 if is_reality(item) else 1,
+        1 if looks_russian(item) else 0,
+    )
 
 
 def _ip24(host: str) -> str:

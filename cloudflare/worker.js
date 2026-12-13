@@ -1945,6 +1945,7 @@ function endpointOf(uri) {
   let security = "";
   let sni = "";
   let pbk = "";
+  let transport = "tcp";
 
   if (scheme === "vmess") {
     try {
@@ -1952,6 +1953,7 @@ function endpointOf(uri) {
       host = String(cfg.add || "").trim();
       port = parseInt(cfg.port, 10);
       sni = String(cfg.sni || cfg.host || "").trim();
+      transport = String(cfg.net || "tcp").toLowerCase() || "tcp";
       if (!name) name = String(cfg.ps || "");
     } catch (e) {
       return null;
@@ -1987,6 +1989,7 @@ function endpointOf(uri) {
       security = (params.get("security") || "").toLowerCase();
       sni = params.get("sni") || params.get("peer") || params.get("host") || "";
       pbk = params.get("pbk") || "";
+      transport = (params.get("type") || "tcp").toLowerCase() || "tcp";
     } catch (e) {
       /* кривой query — конфиг всё равно попробуем */
     }
@@ -1998,7 +2001,7 @@ function endpointOf(uri) {
 
   name = cleanName(name) || host + ":" + port;
   const reality = security === "reality" || Boolean(pbk);
-  return { scheme, host, port, name, uri, sni, pbk, reality };
+  return { scheme, host, port, name, uri, sni, pbk, reality, transport };
 }
 
 /** Кандидаты на проверку: TCP на любом порту; UDP-схемы исключены. */
@@ -2015,9 +2018,29 @@ function sniScore(item) {
   return 2;
 }
 
-/** Идентичность сервера для дедупа: хост + SNI + публичный ключ Reality. */
-function identityOf(item) {
-  return (item.host + "|" + (item.sni || "") + "|" + (item.pbk || "")).toLowerCase();
+function isDomain(host) {
+  const h = String(host || "");
+  return Boolean(h) && !h.includes(":") && /[a-z]/i.test(h);
+}
+
+/** 0 — маскировка под обычный сайт (домен + ws/grpc/httpupgrade + TLS), 1 — остальное.
+ *
+ * На мобильном ТСПУ Reality на голых IP режется первым, без «волн» — по факту
+ * «TLS на IP без домена». Конфиг, неотличимый от захода на CDN-сайт, живёт.
+ * В источниках таких ~2%, поэтому без приоритета они оставались в хвосте.
+ * TLS в item нет — endpointOf его не сохраняет; считаем маскировкой домен
+ * на 443 с ws/grpc/httpupgrade (без TLS на 443 CDN не ходят), плюс Reality
+ * на домене (он тоже маскируется под домен, а не под IP).
+ */
+function camoRank(item) {
+  const t = String(item.transport || "tcp").toLowerCase();
+  const streamed = t === "ws" || t === "grpc" || t === "httpupgrade" || t === "http" || t === "http2";
+  const domain = isDomain(item.host);
+  if (!domain || !streamed) return 1;
+  // TLS-класс: на 443 у CDN всегда TLS; на остальных портах считаем TLS только
+  // при Reality (security="reality" в endpointOf не сохраняется, но reality=true).
+  if (item.port === 443 || item.reality) return 0;
+  return 1;
 }
 
 function parseSource(text) {
@@ -2399,16 +2422,13 @@ function isRussianUri(uri) {
 
 /**
  * 443 и 80 остаются приоритетными при проверке, но нестандартные TCP-порты
- * не отбрасываются. Далее учитываются SNI и Reality.
+ * не отбрасываются. Маскировка под CDN — первая: на мобильном ТСПУ Reality
+ * на голых IP режется без «волн», а домен+ws+TLS живёт. Далее SNI и Reality.
  */
 function mobileScore(item) {
-  // Предпочитаем 443 и 80, но проверяем и остальные TCP-порты.
-  // SNI важнее Reality: на мобильном ТСПУ режет Reality с зарубежным SNI
-  // первым, а VLESS/WS на 443 с SNI из белого списка РФ проходит.
   const port = item.port === 443 ? 0 : item.port === 80 ? 100 : 200;
-  const sni = sniScore(item) * 10;
-  const reality = item.reality ? 0 : 1;
-  return port + sni + reality;
+  // camoRank идёт первым: 0 у CDN-класса, остальные — ниже любого порта.
+  return camoRank(item) * 1000 + port + sniScore(item) * 10 + (item.reality ? 0 : 1);
 }
 
 /**
