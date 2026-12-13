@@ -2421,10 +2421,20 @@ async def _run_inner(args: argparse.Namespace) -> int:
             deadline=filter_deadline,
             recover_max=args.prefilter_recover_max,
         )
-        if filter_deadline is not None and len(reachable) < len(candidates):
+        # Два разных исхода фильтра, в логе их не путать:
+        # — время вышло на середине списка: часть адресов не проверена и
+        #   правда уйдёт в следующие прогоны;
+        # — список проверен целиком: «остальные» — те, кого сеть не пустила
+        #   (или серверы мертвы), повтор ниже перепроверит их ещё раз.
+        if filter_deadline is not None and time.monotonic() >= filter_deadline:
             print(
                 f"белые: время на фильтр вышло — просмотрел {len(scan)} адресов,"
                 " остальные уйдут в следующие прогоны"
+            )
+        elif len(reachable) < len(candidates):
+            print(
+                f"белые: фильтр прошёл весь список ({len(scan)}) —"
+                " остальных сеть не пустила (или серверы мертвы)"
             )
         # Порядок исходного списка (свежая голова, ротация хвоста) сохраняем:
         # сортировка выше служила только выбору под потолком времени.
