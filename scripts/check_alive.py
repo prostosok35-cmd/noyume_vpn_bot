@@ -395,6 +395,7 @@ async def prefilter(
     timeout: float,
     label: str,
     deadline: float | None = None,
+    recover_max: int = 0,
 ) -> list[dict[str, Any]]:
     """Ступень 1: отсеиваем заведомо мёртвые адреса до запуска sing-box.
 
@@ -403,6 +404,10 @@ async def prefilter(
 
     deadline — общий потолок времени на пачку: он нужен повтору отвергнутых,
     чтобы тот не занял весь бюджет прогона.
+
+    recover_max — сколько отвергнутых перепроверять сразу (0 — все). На
+    телефоне повтор всех удваивает время фильтра, и на проверку трафиком уже
+    ничего не остаётся.
     """
     if not items:
         return []
@@ -418,6 +423,8 @@ async def prefilter(
     # CGNAT), и живой адрес регулярно вылетал на первой попытке, так и не дойдя
     # до sing-box. Вторая попытка стоит секунды, а отсеивает в разы меньше.
     dead = [index for index, ok in enumerate(flags) if not ok]
+    if recover_max > 0 and len(dead) > recover_max:
+        dead = dead[:recover_max]
     recovered = 0
     if dead:
         await asyncio.sleep(1.0)
@@ -2392,9 +2399,6 @@ async def _run_inner(args: argparse.Namespace) -> int:
             )
         candidates = select_candidates(uris, pool_hosts, offset_hours)
         print(f"белых кандидатов ({source}): {len(candidates)}")
-        reachable = await prefilter(
-            candidates, args.prefilter_concurrency, args.prefilter_timeout, "белые"
-        )
         # Сети, на которых уже работал хоть один узел: их адреса пробуем
         # первыми и в повторе, и в доборе на проверку трафиком. Сеть оператора
         # пускает не «всё российское», а отдельные сети.
@@ -2402,6 +2406,32 @@ async def _run_inner(args: argparse.Namespace) -> int:
             read_pool_cache()
             + [entry["parsed"]["uri"] for entry in white_alive + regular_alive]
         )
+        # Когда на фильтр есть потолок времени, проверяем сначала знакомые сети:
+        # иначе потолок обрежет конец списка как раз с рабочими адресами.
+        scan = candidates
+        filter_deadline = None
+        if args.prefilter_budget > 0:
+            filter_deadline = time.monotonic() + args.prefilter_budget
+            scan = sorted(candidates, key=lambda item: retry_key(item, known))
+        reachable = await prefilter(
+            scan,
+            args.prefilter_concurrency,
+            args.prefilter_timeout,
+            "белые",
+            deadline=filter_deadline,
+            recover_max=args.prefilter_recover_max,
+        )
+        if filter_deadline is not None and len(reachable) < len(candidates):
+            print(
+                f"белые: время на фильтр вышло — просмотрел {len(scan)} адресов,"
+                " остальные уйдут в следующие прогоны"
+            )
+        # Порядок исходного списка (свежая голова, ротация хвоста) сохраняем:
+        # сортировка выше служила только выбору под потолком времени.
+        if scan is not candidates:
+            order = {id(item): index for index, item in enumerate(candidates)}
+            reachable.sort(key=lambda item: order[id(item)])
+
         # Повтор отвергнутых малыми пачками: на мобильной сети пачка SYN
         # отказывает там, где одиночный адрес открывается (в пуле это уже
         # проверено на 185.178.208.167).
@@ -2687,6 +2717,14 @@ def main() -> int:
     # Потолок времени на этот повтор, секунды: 0 — без потолка. На телефоне
     # 120 с, чтобы после него осталось время на проверку трафиком.
     parser.add_argument("--prefilter-retry-budget", type=float, default=0.0)
+    # Потолок времени на сетевой фильтр кандидатов, секунды: 0 — без потолка.
+    # На телефоне 2500 адресов при 12 соединениях и 8 с на адрес — это около
+    # 28 минут, и на проверку трафиком уже ничего не оставалось. С потолком
+    # фильтр проверяет столько, сколько влезает, и отдаёт их дальше.
+    parser.add_argument("--prefilter-budget", type=float, default=0.0)
+    # Сколько отвергнутых перепроверять сразу в фильтре (0 — все). На телефоне
+    # 400: полный повтор удваивал время фильтра и съедал бюджет прогона.
+    parser.add_argument("--prefilter-recover-max", type=int, default=0)
     # "off" — не отсеивать адреса пула по TCP: на мобильной сети такой фильтр
     # даёт ложные отказы, а пул короткий, чтобы проверять его целиком.
     parser.add_argument("--pool-prefilter", choices=["on", "off"], default="on")
