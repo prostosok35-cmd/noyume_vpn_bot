@@ -224,6 +224,10 @@ const RU_SNI = [
   "gosuslugi", "vk.com", "userapi", "mail.ru", "ok.ru", "sber", "ozon",
   "wildberries", "avito", "yandex", "ya.ru", "mts.ru", "beeline", "megafon",
   "tele2", "rt.ru", "tinkoff", "alfabank", "2gis", "kinopoisk", "dns-shop",
+  // Добавлено 15.12.2026 по замерам белых списков: max.ru, x5.ru,
+  // hd.kinopoisk.ru проходили проверку симкой, остальные — из списков операторов.
+  "max.ru", "x5.ru", "rzd.ru", "vk.ru", "vkvideo", "rutube", "sberbank",
+  "mos.ru", "nalog.ru", "vtb.ru", "psbank", "gazprombank", "dzen.ru",
 ];
 // Популярные иностранные SNI: часто проходят, но в РФ их могут замедлять.
 const PREFERRED_SNI = [
@@ -297,6 +301,12 @@ const REGULAR_SOURCES = [
 ];
 
 const SUPPORTED = new Set(["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic"]);
+// Транспорты, которые понимает sing-box (им проверяет телефон).
+// xhttp/splithttp/kcp/quic в официальном sing-box нет: такие ссылки
+// телефон всё равно не проверит, поэтому в кандидаты их не берём.
+const SINGBOX_TRANSPORTS = new Set([
+  "tcp", "none", "raw", "ws", "grpc", "http", "httpupgrade", "http2", "h2",
+]);
 
 // Внешний CORS не нужен: страница и подписка живут на одном домене, а Happ
 // и Incy — нативные клиенты, они CORS не проверяют. Открытый `*` позволял
@@ -2132,6 +2142,7 @@ function endpointOf(uri) {
       port = parseInt(cfg.port, 10);
       sni = String(cfg.sni || cfg.host || "").trim();
       transport = String(cfg.net || "tcp").toLowerCase() || "tcp";
+      security = String(cfg.tls || "").toLowerCase() === "tls" ? "tls" : "none";
       if (!name) name = String(cfg.ps || "");
     } catch (e) {
       return null;
@@ -2179,7 +2190,7 @@ function endpointOf(uri) {
 
   name = cleanName(name) || host + ":" + port;
   const reality = security === "reality" || Boolean(pbk);
-  return { scheme, host, port, name, uri, sni, pbk, reality, transport };
+  return { scheme, host, port, name, uri, sni, pbk, reality, transport, security };
 }
 
 /** Кандидаты на проверку: TCP на любом порту; UDP-схемы исключены. */
@@ -2201,24 +2212,35 @@ function isDomain(host) {
   return Boolean(h) && !h.includes(":") && /[a-z]/i.test(h);
 }
 
-/** 0 — маскировка под обычный сайт (домен + ws/grpc/httpupgrade + TLS), 1 — остальное.
+function hasRealTls(item) {
+  const sec = String(item.security || "").toLowerCase();
+  return Boolean(item.reality) || sec === "tls" || sec === "xtls";
+}
+
+/** Класс конфига для сети в режиме белых списков: меньше — лучше.
  *
- * На мобильном ТСПУ Reality на голых IP режется первым, без «волн» — по факту
- * «TLS на IP без домена». Конфиг, неотличимый от захода на CDN-сайт, живёт.
- * В источниках таких ~2%, поэтому без приоритета они оставались в хвосте.
- * TLS в item нет — endpointOf его не сохраняет; считаем маскировкой домен
- * на 443 с ws/grpc/httpupgrade (без TLS на 443 CDN не ходят), плюс Reality
- * на домене (он тоже маскируется под домен, а не под IP).
+ * Замеры на SIM в режиме белых списков (август–сентябрь 2026) показали:
+ * проходят только конфиги с настоящим TLS-рукопожатием на 443 с разрешённым
+ * российским SNI (VLESS + Reality или TLS), а WebSocket и конфиги без TLS
+ * не проходили ни разу. Поэтому порядок: TLS раньше конфигов без TLS,
+ * обычный TCP/raw/gRPC раньше ws, 443 раньше остальных портов, российский
+ * SNI раньше иностранного, Reality чуть раньше обычного TLS.
+ *
+ * Раньше первым шёл «CDN-класс» (домен + ws + TLS), и телефон тратил бюджет
+ * на WebSocket, который в белых списках не работает.
  */
-function camoRank(item) {
+function whitelistRank(item) {
   const t = String(item.transport || "tcp").toLowerCase();
-  const streamed = t === "ws" || t === "grpc" || t === "httpupgrade" || t === "http" || t === "http2";
-  const domain = isDomain(item.host);
-  if (!domain || !streamed) return 1;
-  // TLS-класс: на 443 у CDN всегда TLS; на остальных портах считаем TLS только
-  // при Reality (security="reality" в endpointOf не сохраняется, но reality=true).
-  if (item.port === 443 || item.reality) return 0;
-  return 1;
+  const native = t === "tcp" || t === "none" || t === "raw" || t === "grpc" ? 0 : 1;
+  const realTls = hasRealTls(item) ? 0 : 1;
+  const port = item.port === 443 ? 0 : item.port === 80 ? 1 : 2;
+  const rank = realTls * 100000 + native * 10000 + port * 1000 + sniScore(item) * 100;
+  return rank + (item.reality ? 0 : 10);
+}
+
+// Старое имя оставлено для совместимости с кодом, который его звал.
+function camoRank(item) {
+  return whitelistRank(item);
 }
 
 function parseSource(text) {
@@ -2376,15 +2398,18 @@ async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURC
     for (const uri of list) {
       const item = endpointOf(uri);
       if (!item || isPrivateHost(item.host)) continue;
+      // Транспорт, которого нет в sing-box, телефон не проверит: не тратим
+      // на него квоту источника.
+      if (!SINGBOX_TRANSPORTS.has(String(item.transport || "tcp").toLowerCase())) continue;
       const key = (item.host + ":" + item.port).toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
       fresh.push({ uri: uri, item: item });
       if (fresh.length >= perSource) break;
     }
-    // Внутри источника первыми идут самые перспективные для сети оператора:
-    // 443/80, SNI из белых списков РФ, Reality. Обрезка квоты тогда отсеивает
-    // хвост, а не случайные строки из начала.
+    // Внутри источника первыми идут самые перспективные для белых списков:
+    // TLS на 443 поверх TCP/raw/gRPC с SNI из белых списков РФ. Обрезка квоты
+    // тогда отсеивает хвост, а не случайные строки из начала.
     fresh.sort((a, b) => mobileScore(a.item) - mobileScore(b.item));
     for (const entry of fresh) {
       out.push(entry.uri);
@@ -2599,14 +2624,12 @@ function isRussianUri(uri) {
 }
 
 /**
- * 443 и 80 остаются приоритетными при проверке, но нестандартные TCP-порты
- * не отбрасываются. Маскировка под CDN — первая: на мобильном ТСПУ Reality
- * на голых IP режется без «волн», а домен+ws+TLS живёт. Далее SNI и Reality.
+ * Порядок для телефона: тот же whitelist_rank — сначала то, что проходит
+ * белый список (настоящий TLS на 443 с разрешённым SNI), WebSocket и конфиги
+ * без TLS — в хвосте.
  */
 function mobileScore(item) {
-  const port = item.port === 443 ? 0 : item.port === 80 ? 100 : 200;
-  // camoRank идёт первым: 0 у CDN-класса, остальные — ниже любого порта.
-  return camoRank(item) * 1000 + port + sniScore(item) * 10 + (item.reality ? 0 : 1);
+  return whitelistRank(item);
 }
 
 /**
@@ -2792,17 +2815,22 @@ async function readAlive(env) {
       (item.group === "unknown" ? unknown : working).push(item);
     };
 
+    // Внутри пула лучший класс — первым: TLS на 443 с разрешённым SNI, потом
+    // WebSocket и конфиги без TLS. Так старый пул, собранный с прежним
+    // порядком, тоже встаёт правильно сразу, без ожидания перепроверки.
+    const ranked = (items) =>
+      [...items].sort((a, b) => mobileScore(a) - mobileScore(b));
     // Сначала живые/устаревшие: при совпадении host:port они важнее неизвестных.
     for (const source of sources) {
       if (source.data.state === "unknown") continue;
-      for (const item of source.data.items) {
+      for (const item of ranked(source.data.items)) {
         if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
         add(item, source);
       }
     }
     for (const source of sources) {
       if (source.data.state !== "unknown") continue;
-      for (const item of source.data.items) {
+      for (const item of ranked(source.data.items)) {
         if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
         add(item, source);
       }

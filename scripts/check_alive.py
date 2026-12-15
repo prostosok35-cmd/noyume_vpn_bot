@@ -112,6 +112,11 @@ RU_SNI = (
     "gosuslugi", "vk.com", "userapi", "mail.ru", "ok.ru", "sber", "ozon",
     "wildberries", "avito", "yandex", "ya.ru", "mts.ru", "beeline", "megafon",
     "tele2", "rt.ru", "tinkoff", "alfabank", "2gis", "kinopoisk", "dns-shop",
+    # Добавлено 15.12.2026: имена, с которыми конфиги прошли проверку симкой в
+    # режиме белых списков (max.ru, x5.ru, hd.kinopoisk.ru) или стоят в
+    # разрешённых списках операторов (госуслуги, банки, транспорт).
+    "max.ru", "x5.ru", "rzd.ru", "vk.ru", "vkvideo", "rutube", "sberbank",
+    "mos.ru", "nalog.ru", "vtb.ru", "psbank", "gazprombank", "dzen.ru",
 )
 PREFERRED_SNI = (
     "google", "gstatic", "googleapis", "youtube",
@@ -683,26 +688,35 @@ def is_domain(host: str) -> bool:
     return bool(h) and ":" not in h and any(c.isalpha() for c in h)
 
 
-def camo_rank(item: dict[str, Any]) -> int:
-    """0 — маскировка под обычный сайт: домен + ws/grpc/httpupgrade + TLS.
-    1 — всё остальное.
+def whitelist_rank(item: dict[str, Any]) -> int:
+    """Класс конфига для сети в режиме белых списков: меньше — раньше проверяем.
 
-    На мобильном ТСПУ Reality на «голых» IP режется первым — по самому факту
-    «TLS на IP без домена», без всяких волн. Конфиг, который неотличим от
-    захода на CDN-сайт (домен, WebSocket, TLS на 443), проходит чаще всего.
-    В источниках таких конфигов мало (~2%), поэтому без приоритета они
-    проверялись последними и бюджет кончался раньше них.
+    Замеры на SIM в режиме белых списков (август–сентябрь 2026, независимые
+    замеры Толмачёва и Хабра) показали: из 28 живых серверов через белый
+    список прошли 4, и все — VLESS + Reality с разрешённым российским SNI на
+    443 порту. WebSocket не прошёл ни разу (0 из 8), конфиги без TLS — тоже 0.
+    То есть решает не «маскировка под CDN», а настоящее TLS-рукопожатие с
+    разрешённым именем сайта на разрешённом адресе.
+
+    Поэтому старшинство такое:
+    - TLS: Reality или обычный TLS раньше конфигов без TLS (без TLS не проходит);
+    - транспорт: tcp/raw и gRPC (он тоже держит TLS-рукопожатие) раньше ws/http;
+    - порт: 443 раньше 80 и остальных (в белом списке открыт 443);
+    - SNI: разрешённый российский раньше иностранного и пустого;
+    - Reality чуть раньше обычного TLS.
+
+    Исходная версия ставила на первое место домен + ws + TLS («CDN-класс»)
+    и топила Reality на IP. Из-за этого бюджет телефона уходил на WebSocket,
+    который в белых списках не проходит, а рабочие конфиги оставались в хвосте.
     """
     out = item["outbound"]
     tls = out.get("tls") or {}
     transport = (out.get("transport") or {}).get("type") or "tcp"
-    if (
-        tls.get("enabled")
-        and is_domain(str(out.get("server") or ""))
-        and transport in ("ws", "grpc", "httpupgrade", "http")
-    ):
-        return 0
-    return 1
+    native = 0 if transport in ("tcp", "raw", "grpc") else 1
+    real_tls = 0 if tls.get("enabled") else 1
+    port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
+    rank = real_tls * 100000 + native * 10000 + port * 1000 + sni_rank(item) * 100
+    return rank + (0 if tls.get("reality") else 1) * 10
 
 
 def is_mobile(item: dict[str, Any]) -> bool:
@@ -752,55 +766,26 @@ def sni_rank(item: dict[str, Any]) -> int:
     return 2
 
 
-def order_key(entry: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
-    """Маскировка под CDN → зарубежный адрес → 443 → 80 → запасные порты,
-    внутри — SNI, потом Reality, потом задержка.
+def order_key(entry: dict[str, Any]) -> tuple[int, float]:
+    """Порядок в подписке: сначала класс, который проходит белый список,
+    внутри класса — меньшая задержка.
 
-    Маскировка идёт первой: на мобильном ТСПУ Reality на голых IP режется без
-    всяких волн, а CDN-конфиг живёт. Класса такого в источниках мало, поэтому
-    без приоритета он оставался в хвосте и не доходил до подписки.
-
-    Локация идёт второй: белый список на зарубежном сервере — это и обход
-    блокировок, и зарубежный выход, поэтому он выше равного по качеству
-    российского адреса.
-
-    SNI идёт раньше Reality намеренно: на мобильном ТСПУ режет Reality с
-    зарубежным SNI в первую очередь, а обычный VLESS/WS на 443 с SNI из
-    белого списка РФ проходит. Поэтому «российский SNI без Reality» выше
-    «Reality с microsoft.com».
+    Страну выхода и метку в имени ставит attach_exit_country, поэтому
+    «российская» подпись в исходной ссылке качество не описывает и в
+    сортировке не участвует.
     """
     item = entry["parsed"]
-    port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
-    return (
-        camo_rank(item),
-        1 if looks_russian(item) else 0,
-        port,
-        sni_rank(item),
-        0 if is_reality(item) else 1,
-        entry["latency"] or 99999,
-    )
+    return (whitelist_rank(item), entry["latency"] or 99999)
 
 
-def candidate_key(item: dict[str, Any]) -> tuple[int, int, int, int, int]:
-    """Порядок проверки кандидатов: маскировка под CDN, 443, SNI из белого
-    списка, не Reality.
+def candidate_key(item: dict[str, Any]) -> tuple[int]:
+    """Порядок проверки кандидатов: класс для белых списков (whitelist_rank).
 
-    Бюджет проверок ограничен, а раньше он тратился в порядке источников:
-    Reality с произвольным SNI занимал проверки раньше конфигов, которые
-    оператор действительно пропускает. Сортировка стабильная, поэтому
-    ротация внутри групп одинакового качества сохраняется.
+    Бюджет проверок на телефоне ограничен, поэтому первыми идут конфиги,
+    которые в замерах реально проходили белый список. Сортировка стабильная,
+    поэтому ротация внутри групп одинакового качества сохраняется.
     """
-    port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
-    # Локация — после маскировки и порта: качество обхода важнее географии,
-    # но при равном качестве первыми проверяются зарубежные адреса
-    # (и неопознанные).
-    return (
-        camo_rank(item),
-        port,
-        sni_rank(item),
-        0 if is_reality(item) else 1,
-        1 if looks_russian(item) else 0,
-    )
+    return (whitelist_rank(item),)
 
 
 def _ip24(host: str) -> str:
@@ -993,10 +978,11 @@ async def open_site_tunnel(args: argparse.Namespace, url: str, token: str) -> bo
     if not items:
         print("туннель: в кеше нет кандидатов, строить не из чего")
         return False
-    # Порядок туннеля — как у кандидатов на проверку: сначала конфиги,
-    # замаскированные под CDN (домен + ws на 443), потом остальные. Сортировка
-    # стабильная, поэтому пул прошлого прогона (он стоит первым в uris) при
-    # равном классе идёт впереди непроверенного кеша кандидатов.
+    # Порядок туннеля — как у кандидатов на проверку: сначала класс, который
+    # проходит белый список (TLS на 443 поверх TCP/raw/gRPC с разрешённым SNI),
+    # потом WebSocket и конфиги без TLS. Сортировка стабильная, поэтому пул
+    # прошлого прогона (он стоит первым в uris) при равном классе идёт впереди
+    # непроверенного кеша кандидатов.
     items.sort(key=candidate_key)
     reachable = await prefilter(items[: args.tunnel_pool], 32, 5.0, "туннель")
     if not reachable:
@@ -2620,18 +2606,11 @@ async def _run_inner(args: argparse.Namespace) -> int:
     if not args.no_flags:
         await decorate_flags([entry["parsed"] for entry in white_alive + regular_alive])
 
-    # Порядок белых списков в подписке: сначала зарубежные адреса — обход
-    # блокировок по SNI работает, а выход зарубежный, ради чего VPN и берут.
-    # Белые на российских адресах остаются (если зарубежных не наберётся,
-    # лучше так, чем пусто), но в конце списка. Сортировка стабильная, поэтому
-    # внутри каждой части сохраняется прежний порядок по порту/SNI/задержке.
-    foreign_white = [entry for entry in white_alive if not looks_russian(entry["parsed"])]
-    russian_white = [entry for entry in white_alive if looks_russian(entry["parsed"])]
-    white_alive = foreign_white + russian_white
-    print(
-        f"белые по локации: зарубежных {len(foreign_white)}, "
-        f"российских {len(russian_white)} (российские — в запасе, в конце)"
-    )
+    # Порядок белых списков в подписке задан order_key: сначала класс,
+    # который проходит белый список (Reality/TLS на 443 с разрешённым SNI),
+    # затем меньшая задержка. Делить на «российские» и «зарубежные» по
+    # подписи ссылки больше не нужно: вход у белого списка всегда российский,
+    # а страна выхода уже стоит в имени («🇳🇱 NL — выход»).
 
     await checker.close()
 

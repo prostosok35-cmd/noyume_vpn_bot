@@ -294,26 +294,72 @@ class TlsRetryTests(unittest.TestCase):
         self.assertEqual(checker.variants, [None, "chrome-fragment"])
 
 
-class TunnelCandidateOrderTests(unittest.TestCase):
-    """Туннель до сайта: первым пробуем конфиг, замаскированный под CDN.
+class WhitelistOrderTests(unittest.TestCase):
+    """Порядок проверки — по замерам белых списков 2026 года.
 
-    На мобильном ТСПУ Reality на голом IP режется первым, а CDN-конфиг
-    (домен + ws + TLS на 443) живёт. Кандидаты туннеля должны идти в том же
-    порядке, что и кандидаты на проверку трафиком.
+    Проверка симкой в режиме белых списков (август–сентябрь 2026): прошли
+    только VLESS + Reality с разрешённым российским SNI на 443, WebSocket
+    не прошёл ни разу (0 из 8), конфиги без TLS — тоже 0. Значит, первыми
+    должны идти Reality/TLS поверх TCP на 443 с SNI из белого списка, а не
+    «CDN-класс» (домен + ws + TLS), как было раньше.
     """
 
-    def test_cdn_before_reality_ip(self):
+    def test_reality_ru_sni_before_cdn_ws(self):
+        reality = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=reality&type=tcp&sni=vk.com&pbk=k&sid=01#reality"
+        )
         cdn = parse_uri(
             "vless://00000000-0000-4000-8000-000000000000@cdn.example.com:443"
             "?security=tls&type=ws&sni=cdn.example.com&path=%2Fws#cdn"
         )
-        reality_ip = parse_uri(
-            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
-            "?security=reality&type=raw&sni=www.microsoft.com&pbk=k&sid=01#reality"
-        )
+        self.assertIsNotNone(reality)
         self.assertIsNotNone(cdn)
-        self.assertIsNotNone(reality_ip)
-        self.assertLess(candidate_key(cdn), candidate_key(reality_ip))
+        self.assertLess(candidate_key(reality), candidate_key(cdn))
+
+    def test_ru_sni_before_foreign_sni(self):
+        ru = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=reality&type=tcp&sni=max.ru&pbk=k&sid=01#ru"
+        )
+        foreign = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=reality&type=tcp&sni=www.microsoft.com&pbk=k&sid=01#foreign"
+        )
+        self.assertLess(candidate_key(ru), candidate_key(foreign))
+
+    def test_tls_before_no_tls(self):
+        tls = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=tls&type=tcp&sni=vk.com#tls"
+        )
+        plain = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=none&type=tcp#plain"
+        )
+        self.assertLess(candidate_key(tls), candidate_key(plain))
+
+    def test_443_before_other_port(self):
+        p443 = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=reality&type=tcp&sni=vk.com&pbk=k&sid=01#a"
+        )
+        other = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:8443"
+            "?security=reality&type=tcp&sni=vk.com&pbk=k&sid=01#b"
+        )
+        self.assertLess(candidate_key(p443), candidate_key(other))
+
+    def test_plain_ws_is_last(self):
+        plain_ws = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:80"
+            "?security=none&type=ws&host=vk.com&path=%2F#ws"
+        )
+        reality = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=reality&type=grpc&sni=vk.com&pbk=k&sid=01#r"
+        )
+        self.assertLess(candidate_key(reality), candidate_key(plain_ws))
 
 
 if __name__ == "__main__":
