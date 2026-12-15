@@ -101,6 +101,10 @@ SOURCES=https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WH
 | `SUB_MAX_AGE_HOURS` | максимальный возраст проверки | 6 |
 | `SUPPORT_URL` | кнопка поддержки в карточке Happ/Incy (`t.me/...` — иконка Telegram) | `https://t.me/noyume_vpn_bot` |
 
+### Документы для оплаты (Cloudflare)
+
+Страницы `/offer`, `/privacy`, `/consent`, `/refund` — оферта, политика, согласие на обработку ПД и возврат. Реквизиты продавца берутся из переменных воркера: `SELLER_NAME` (имя или «самозанятый Иван Иванов») и `SELLER_INN` (ИНН). Вторая нужна, только если есть. Пока `SELLER_NAME` пусто, в документах написано «владелец сервиса Noyume VPN» — этого для проверок мало, заполните переменные в настройках воркера.
+
 ## Проверка без Telegram
 
 ```bash

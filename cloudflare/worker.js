@@ -28,6 +28,172 @@ const PROFILE_TITLE = "Noyume VPN";
 // Кнопка поддержки в карточке подписки (Happ/Incy): ссылка на Telegram
 // показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
 const SUPPORT_URL = "https://t.me/noyume_vpn_bot";
+// --- Юридические документы -------------------------------------------------
+// Один текст на весь сервис: страницы /offer, /privacy, /consent, /refund,
+// ссылки в подвале приложения и сообщения бота. Реквизиты продавца — из
+// переменных Cloudflare SELLER_NAME и SELLER_INN. Пока они не заданы, пишем
+// «владелец сервиса Noyume VPN»: для закона этого мало, заполните их.
+const DOCS_VERSION = "1.0 от 15.12.2026";
+
+function sellerLine(env) {
+  const name = String((env && env.SELLER_NAME) || "").trim() || "владелец сервиса Noyume VPN";
+  const inn = String((env && env.SELLER_INN) || "").trim();
+  return "Продавец и оператор данных: " + name + (inn ? ", ИНН " + inn : "") + ". Связь: " + SUPPORT_URL + ".";
+}
+
+function legalDocs(env) {
+  const seller = sellerLine(env);
+  return {
+    offer: {
+      title: "Публичная оферта",
+      sections: [
+        ["Общие положения", [
+          "Noyume VPN (далее — Сервис) работает в Telegram: бот @noyume_vpn_bot и мини-приложение. Эти правила являются публичной офертой и описывают платную услугу. Оплачивая слот или пользуясь Сервисом, вы принимаете правила целиком.",
+        ]],
+        ["Что входит в услугу", [
+          "Бесплатно Сервис выдаёт одну подписку на одно устройство: набор серверов, которые обновляются автоматически. Платная услуга — дополнительное устройство (слот) в той же подписке на 30 дней. Слот продлевается, если купить его ещё раз.",
+        ]],
+        ["Цена и оплата", [
+          "Цена одного слота — 10 звёзд Telegram (XTR) на 30 дней. Оплата проходит внутри Telegram, данные банковских карт Сервису не передаются и не хранятся. Слот включается сразу после подтверждения оплаты и действует 30 дней. Слот привязан к аккаунту Telegram, с которого оплачен.",
+        ]],
+        ["Возврат", [
+          "Если слот не включился или не работает по вине Сервиса, напишите в поддержку: " + SUPPORT_URL + ". Ответим в течение 3 рабочих дней. Если причина на нашей стороне, вернём звёзды Telegram тем же способом, каким был платёж, в срок до 10 календарных дней с момента обращения. Если слот уже работал, возврат рассматриваем отдельно. Коротко — в разделе «Возврат».",
+        ]],
+        ["Что нельзя", [
+          "Нельзя использовать Сервис для незаконных действий, спама и атак, передавать личную ссылку посторонним и перепродавать доступ. При нарушении Сервис может ограничить доступ без возврата.",
+        ]],
+        ["Бесплатные серверы", [
+          "Бесплатные серверы общие и принадлежат третьим лицам. Сервис не обещает их скорость и постоянную доступность. Не входите через общие серверы в банки, Госуслуги и другие важные сайты.",
+        ]],
+        ["Ответственность", [
+          "Сервис старается поддерживать работу, но не отвечает за перерывы из-за сети оператора, блокировок на стороне третьих лиц и работы чужих серверов. Ответственность Сервиса ограничена суммой оплаты за слот.",
+        ]],
+        ["Персональные данные", [
+          "Как мы обращаемся с данными, описано в Политике конфиденциальности и Согласии на обработку персональных данных. Это отдельные документы, они не входят в оферту.",
+        ]],
+        ["Изменения", [
+          "Сервис может менять правила. Новая версия публикуется на этой странице с датой. Оплаченный слот действует на условиях, которые были на момент оплаты.",
+        ]],
+        ["Реквизиты", [seller]],
+      ],
+    },
+    privacy: {
+      title: "Политика конфиденциальности",
+      sections: [
+        ["Кто обрабатывает данные", [seller]],
+        ["Какие данные мы храним", [
+          "Идентификатор Telegram (ID). Имя и username из Telegram, если вы их открыли. Идентификатор устройства: HWID, данные браузера (UA) и подсеть адреса — чтобы закрепить ссылку за вашим устройством. Даты создания подписки и последнего входа. Сведения о платеже: номер, дата, число звёзд. Текст обращений в поддержку.",
+        ]],
+        ["Зачем", [
+          "Выдать подписку и ссылку. Не пускать посторонних к вашей ссылке: одна ссылка — одно устройство. Учитывать оплату и продление слота. Отвечать на обращения в поддержку.",
+        ]],
+        ["На каком основании", [
+          "Выдача подписки и слота — исполнение договора. Остальное — ваше согласие; оно даётся отдельной галочкой при оплате и описано в документе «Согласие на обработку персональных данных».",
+        ]],
+        ["Кому передаются данные", [
+          "Telegram — оплата звёздами и доставка сообщений бота. Cloudflare — хранение базы и работа сайта. Мы не продаём данные и не передаём их для рекламы.",
+        ]],
+        ["Где и сколько хранятся", [
+          "База работает на серверах Cloudflare, в том числе за пределами России. Данные хранятся, пока действует подписка, и ещё 30 дней после; затем удаляем.",
+        ]],
+        ["Чего мы не делаем", [
+          "Не читаем переписку. Не сохраняем, какие сайты вы открываете. Не подключаем рекламные трекеры и аналитику.",
+        ]],
+        ["Ваши права", [
+          "Вы можете узнать, какие данные о вас есть, исправить или удалить их. Напишите в поддержку: " + SUPPORT_URL + ". Ответим в течение 10 рабочих дней. Если удалить подписку, данные устройства тоже удаляются.",
+        ]],
+        ["Защита", [
+          "Доступ к базе закрыт ключами. Ключ подписки из адреса не передаётся другим сайтам: в заголовках стоит Referrer-Policy: no-referrer.",
+        ]],
+        ["Контакты", [seller]],
+      ],
+    },
+    consent: {
+      title: "Согласие на обработку персональных данных",
+      sections: [
+        ["Кому и на что", [
+          "Я даю согласие " + seller + " на обработку моих персональных данных на условиях ниже.",
+        ]],
+        ["Какие данные", [
+          "Идентификатор Telegram, имя и username из Telegram, идентификатор устройства и подсеть, даты подписки, сведения о платежах.",
+        ]],
+        ["Цель", [
+          "Выдача подписки и платного слота, защита ссылки от посторонних, учёт оплат, ответы в поддержку.",
+        ]],
+        ["Что делаем с данными", [
+          "Сбор, запись, хранение, уточнение и удаление. Обработка автоматизированная, в базе Сервиса.",
+        ]],
+        ["Срок и отзыв", [
+          "Согласие действует, пока я пользуюсь Сервисом. Отозвать его можно в любой момент: напишите в поддержку " + SUPPORT_URL + ". После отзыва подписка и данные удаляются.",
+        ]],
+        ["Когда даётся", [
+          "Согласие даётся отдельно от оферты: при оплате слота — отдельной галочкой в приложении, при бесплатной подписке — началом использования. В текст оферты согласие не входит.",
+        ]],
+      ],
+    },
+    refund: {
+      title: "Условия возврата",
+      sections: [
+        ["Когда возвращаем", [
+          "Слот не включился после оплаты или не работает по вине Сервиса.",
+        ]],
+        ["Как попросить", [
+          "Напишите в поддержку " + SUPPORT_URL + " и укажите дату оплаты. Ответим в течение 3 рабочих дней.",
+        ]],
+        ["Сколько ждать", [
+          "Если причина на нашей стороне, звёзды Telegram вернутся тем же способом, каким был платёж, в срок до 10 календарных дней с момента обращения.",
+        ]],
+        ["Если слот уже работал", [
+          "Рассматриваем отдельно: напишите в поддержку, разберёмся.",
+        ]],
+        ["Контакты", [seller]],
+      ],
+    },
+  };
+}
+
+/** Страница документа: простая, без скриптов, со ссылками на остальные. */
+function docPage(env, slug) {
+  const docs = legalDocs(env);
+  const doc = docs[slug];
+  if (!doc) return null;
+  const esc = escapeHtml;
+  const body = doc.sections
+    .map(function (section) {
+      return "<h2>" + esc(section[0]) + "</h2>" + section[1].map(function (p) { return "<p>" + esc(p) + "</p>"; }).join("");
+    })
+    .join("");
+  const links = ["offer", "privacy", "consent", "refund"]
+    .filter(function (key) { return key !== slug; })
+    .map(function (key) { return "<a href=\"/" + key + "\">" + esc(docs[key].title) + "</a>"; })
+    .join(" · ");
+  return (
+    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+    "<title>" + esc(doc.title) + " — Noyume VPN</title>" +
+    "<style>body{margin:0;background:#0b1030;color:#e6e8ff;font:15px/1.6 -apple-system,system-ui,sans-serif}" +
+    "main{max-width:680px;margin:0 auto;padding:20px 18px 40px}a{color:#c4b5fd}" +
+    "h1{font-size:22px;margin:14px 0 2px}h2{font-size:15px;margin:22px 0 6px;color:#fff}" +
+    "p{margin:0 0 10px;color:#c9cdf0}.ver{font-size:12px;color:#8b90b8}.links{margin-top:22px;font-size:12px}</style></head>" +
+    "<body><main><a href=\"/\">← В приложение</a><h1>" + esc(doc.title) + "</h1>" +
+    "<p class=\"ver\">Редакция " + esc(DOCS_VERSION) + "</p>" + body +
+    "<div class=\"links\">" + links + "</div></main></body></html>"
+  );
+}
+
+/** Отметка согласия в D1: кто, с какой версией документов и когда. */
+async function recordConsent(env, tgId) {
+  try {
+    await ensureSubs(env);
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO consents (telegram_id, version, at) VALUES (?, ?, ?)"
+    )
+      .bind(String(tgId), DOCS_VERSION, Date.now())
+      .run();
+  } catch (e) {
+    // Согласие не должно ломать оплату: отметка — вспомогательная.
+  }
+}
 // Подписка привязана к аккаунту Telegram (id из initData), а не к ссылке-ключу.
 // Бесплатно — 1 устройство. Каждое следующее: 10 звёзд на 30 дней
 // (Telegram Stars, валюта XTR). Купленные слоты складываются и продлеваются.
@@ -580,6 +746,9 @@ async function ensureSubs(env) {
       "CREATE INDEX IF NOT EXISTS slots_tg ON slots (telegram_id, expires_at)"
     ),
     env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS consents (telegram_id TEXT PRIMARY KEY, version TEXT NOT NULL, at INTEGER NOT NULL)"
+    ),
+    env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS clients (token TEXT PRIMARY KEY, telegram_id TEXT NOT NULL, client TEXT NOT NULL, ua TEXT, network TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)"
     ),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
@@ -1093,6 +1262,11 @@ color:#0a0f2e;background:linear-gradient(135deg,#fbbf24,#f59e0b)}
 .empty{padding:26px 18px;text-align:center;color:var(--muted);font-size:13px;line-height:1.6;
 border:1px dashed rgba(167,139,250,.28);border-radius:18px}
 footer{margin-top:24px;text-align:center;font-size:11.5px;color:var(--muted);line-height:1.6}
+footer .legal-links{margin-top:8px;display:flex;flex-wrap:wrap;gap:4px 10px;justify-content:center}
+footer .legal-links a{color:var(--muted);text-decoration:underline}
+.consent{display:flex;gap:8px;align-items:flex-start;margin-top:10px;font-size:12px;line-height:1.5;color:var(--muted);text-align:left}
+.consent input{margin-top:2px;flex:none}
+.consent a{color:var(--ink);text-decoration:underline}
 .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);opacity:0;background:rgba(12,16,44,.94);
 border:1px solid var(--line);color:var(--ink);padding:11px 18px;border-radius:999px;font-size:13px;
 transition:.22s ease;pointer-events:none;z-index:9}
@@ -1372,6 +1546,7 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 <div class="dev-count" id="devCount">—</div>
 <div class="dev-list" id="devList"></div>
 <button class="btn primary buy-btn" id="buyBtn" type="button">Добавить устройство · 10 ⭐</button>
+<label class="consent"><input type="checkbox" id="buyConsent"> <span>Принимаю <a href="/offer" target="_blank" rel="noopener">оферту</a> и даю <a href="/consent" target="_blank" rel="noopener">согласие на обработку персональных данных</a></span></label>
 <div class="hint" id="devHint"></div>
 </section>
 <section class="stats">
@@ -1417,7 +1592,8 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 <a class="btn ghost" href="https://t.me/noyume_vpn_bot" style="margin-top:12px">Поддержка в Telegram</a>
 </section>
 </section>
-<footer id="footer">Обновление серверов: каждые 30 минут</footer>
+<footer><span id="footer">Обновление серверов: каждые 30 минут</span>
+<div class="legal-links"><a href="/offer" target="_blank" rel="noopener">Оферта</a><a href="/privacy" target="_blank" rel="noopener">Политика</a><a href="/consent" target="_blank" rel="noopener">Согласие</a><a href="/refund" target="_blank" rel="noopener">Возврат</a></div></footer>
 </main>
 <nav class="nav" aria-label="Разделы">
 <button type="button" data-tab="home" class="active">
@@ -1687,6 +1863,8 @@ background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 
   function buy() {
     if (!tg || !tg.openInvoice) { toast('Покупка — в приложении Telegram'); return; }
+    var consent = $('buyConsent');
+    if (consent && !consent.checked) { toast('Отметьте согласие с офертой'); return; }
     var btn = $('buyBtn');
     btn.disabled = true;
     fetch('/api/buy', { method: 'POST', headers: headers })
@@ -2876,7 +3054,8 @@ function startText(base, token) {
     "Ваша личная подписка — одна постоянная ссылка:\n" +
     "<code>" + escapeHtml(base + "/sub/" + token) + "</code>\n\n" +
     "Добавьте её в Happ или Incy: серверы обновляются автоматически.\n\n" +
-    "Команда /devices — сколько устройств подключено и как добавить ещё одно."
+    "Команда /devices — сколько устройств подключено и как добавить ещё одно.\n\n" +
+    "Документы: оферта " + base + "/offer · политика " + base + "/privacy · согласие " + base + "/consent · возврат " + base + "/refund"
   );
 }
 
@@ -2969,7 +3148,9 @@ async function handleTelegram(request, env, base, update) {
       SLOT_STARS +
       " ⭐ Telegram на " +
       SLOT_DAYS +
-      " дней. Продлевается покупкой ещё раз.";
+      " дней. Продлевается покупкой ещё раз.\n\n" +
+      "Оплата означает принятие оферты и согласия на обработку данных: " +
+      base + "/offer и " + base + "/consent.";
     const reply = { chat_id: chatId, text: body, parse_mode: "HTML", link_preview_options: { is_disabled: true } };
     if (link) {
       await tgApi(env, "sendMessage", {
@@ -3066,6 +3247,18 @@ export default {
       });
     }
 
+    // Документы: оферта, политика, согласие, возврат.
+    if (path === "/offer" || path === "/privacy" || path === "/consent" || path === "/refund") {
+      return new Response(docPage(env, path.slice(1)), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+          ...BASE_HEADERS,
+        },
+      });
+    }
+
     if (path === "/tg" || path === "/tg/webhook") {
       if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
       const parsed = await readJsonLimited(request, 200 * 1024);
@@ -3151,6 +3344,8 @@ export default {
       if (parsed.tooLarge) return json({ error: "too large" }, 413);
       const account = await verifiedTelegram(request, env);
       if (!account) return json({ error: "login required" }, 401);
+      // Мини-приложение зовёт этот адрес только после галочки согласия.
+      await recordConsent(env, account.id);
       const link = await slotInvoiceLink(env, account.id);
       if (!link) return json({ error: "invoice unavailable" }, 502);
       return json({ invoice_link: link, stars: SLOT_STARS, days: SLOT_DAYS });
