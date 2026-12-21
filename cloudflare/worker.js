@@ -342,6 +342,7 @@ const RATE_PER_MIN = {
   "/tg": 60,
   "/cron/check": 6,
   "/ping": 12,
+  "/api/admin/users": 10,
 };
 const rateHits = new Map();
 
@@ -3033,6 +3034,102 @@ function buildSubscription(items) {
   return lines.join("\n") + "\n";
 }
 
+/** Telegram id из владельца ключа: tg:<id> или tg:<id>:<device>. */
+function tgIdFromOwner(owner) {
+  const m = /^tg:(\d{1,24})(?::[A-Za-z0-9_-]{16,64})?$/.exec(String(owner || ""));
+  return m ? m[1] : "";
+}
+
+/**
+ * Сводка по пользователям для владельца бота (только с BOT_TOKEN в заголовке).
+ * Пользователь — любой telegram_id, встретившийся в subs/devices/slots/consents/clients.
+ * Активный — у которого last_seen (приложение, подписка, клиент) или покупка
+ * были за последние 24 часа / 7 дней / 30 дней.
+ */
+async function adminUsers(env, withIds) {
+  await ensureSubs(env);
+  const read = async (sql) => {
+    try {
+      const res = await env.DB.prepare(sql).all();
+      return (res && res.results) || [];
+    } catch (e) {
+      return [];
+    }
+  };
+  const [subs, devs, slots, consents, clients] = await Promise.all([
+    read("SELECT owner, created_at, last_seen FROM subs"),
+    read("SELECT telegram_id, created_at, last_seen, revoked FROM devices"),
+    read("SELECT telegram_id, created_at, expires_at FROM slots"),
+    read("SELECT telegram_id, at FROM consents"),
+    read("SELECT telegram_id, first_seen, last_seen FROM clients"),
+  ]);
+  const people = new Map();
+  const touch = (id, ts, mark) => {
+    const key = String(id || "");
+    if (!/^\d{1,24}$/.test(key)) return null;
+    let user = people.get(key);
+    if (!user) {
+      user = { first: 0, last: 0, subs: false, devices: false, client: false, consent: false, slot: false };
+      people.set(key, user);
+    }
+    const t = Number(ts) || 0;
+    if (t) {
+      if (!user.first || t < user.first) user.first = t;
+      if (t > user.last) user.last = t;
+    }
+    if (mark) user[mark] = true;
+    return user;
+  };
+  let activeDevices = 0;
+  let activeSlots = 0;
+  let consentRows = 0;
+  const now = Date.now();
+  for (const row of subs) {
+    const id = tgIdFromOwner(row.owner);
+    if (id) touch(id, row.last_seen || row.created_at, "subs");
+  }
+  for (const row of devs) {
+    const user = touch(row.telegram_id, row.last_seen || row.created_at, "devices");
+    if (user && !Number(row.revoked)) activeDevices++;
+  }
+  for (const row of slots) {
+    touch(row.telegram_id, row.created_at, "slot");
+    if (Number(row.expires_at) > now) activeSlots++;
+  }
+  for (const row of consents) {
+    consentRows++;
+    touch(row.telegram_id, row.at, "consent");
+  }
+  for (const row of clients) {
+    touch(row.telegram_id, row.last_seen || row.first_seen, "client");
+  }
+  const day = 86400000;
+  const active = { "24h": 0, "7d": 0, "30d": 0 };
+  let withSub = 0;
+  for (const user of people.values()) {
+    if (user.subs) withSub++;
+    if (user.last && now - user.last <= day) active["24h"]++;
+    if (user.last && now - user.last <= 7 * day) active["7d"]++;
+    if (user.last && now - user.last <= 30 * day) active["30d"]++;
+  }
+  const stats = {
+    total: people.size,
+    active_24h: active["24h"],
+    active_7d: active["7d"],
+    active_30d: active["30d"],
+    with_subscription: withSub,
+    active_devices: activeDevices,
+    active_paid_slots: activeSlots,
+    consent_rows: consentRows,
+    updated_at: new Date(now).toISOString(),
+  };
+  if (!withIds) return { stats };
+  const ids = Array.from(people.entries())
+    .sort((a, b) => Number(a[0]) - Number(b[0]) || (a[0] < b[0] ? -1 : 1))
+    .map(([id, user]) => ({ id: id, last_seen: user.last || 0 }));
+  return { stats, users: ids };
+}
+
 async function payload(request, base, env) {
   const pool = await servers(base, env);
   const items = pool.items;
@@ -3590,6 +3687,15 @@ export default {
     if (path === "/ping") {
       const result = await monitor(env, false);
       return json({ ok: true, alerted: Boolean(result && result.alerted) }, 200);
+    }
+
+    if (path === "/api/admin/users") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      const expected = (env && env.BOT_TOKEN) || "";
+      if (!expected || request.headers.get("Authorization") !== "Bearer " + expected) {
+        return json({ error: "forbidden" }, 403);
+      }
+      return json(await adminUsers(env, url.searchParams.get("ids") === "1"));
     }
 
     if (path === "/api/subscription") {
