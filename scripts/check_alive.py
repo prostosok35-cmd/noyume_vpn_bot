@@ -55,11 +55,22 @@ def auth_headers(token: str) -> dict[str, str]:
 # Те же источники, что в cloudflare/worker.js: список подписки потом собирает воркер.
 IGARECK = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/"
 WHITELIST_SOURCES = (
+    # Первыми — то, что пересобирается каждый час: igareck меняет входные
+    # адреса по расписанию, и вчерашний список проверять бессмысленно.
+    # 21.12.2026 рабочий конфиг (WS+TLS на 443) был в свежей версии этого
+    # файла, а через час его адрес уже сменился.
+    IGARECK + "WHITE-CIDR-RU-all.txt",
+    IGARECK + "Vless-Reality-White-Lists-Rus-Mobile.txt",
     IGARECK + "WHITE-SNI-RU-all.txt",
     IGARECK + "WHITE-CIDR-RU-checked.txt",
-    IGARECK + "Vless-Reality-White-Lists-Rus-Mobile.txt",
+    # Отдельная подписка «RU CIDR» под ограниченный мобильный интернет
+    # (обновляется раз в 2 часа) и 500 конфигов, прошедших TCP. Это свежий
+    # источник помимо igareck, когда его очередная ротация не проходит сеть.
+    "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+    "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
+    # Подписка под белые списки, пересобирается каждый час.
+    "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
     "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
-    IGARECK + "WHITE-CIDR-RU-all.txt",
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/white_sni_ru.txt",
     "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
@@ -68,16 +79,13 @@ WHITELIST_SOURCES = (
     "https://raw.githubusercontent.com/u23jd9/russia-whitelist-vpn/main/whitelist_raw.txt",
     # Вторая мобильная подписка igareck (150 CIDR-конфигов): в основном
     # репозитории файл удалён и отдаёт 404, зато в форках он сохранился.
-    # Адреса там другие (36, 58 и 9 российских), поэтому проверка отбирает
-    # из них то, что пропускает сеть оператора.
+    # Форки не обновляются, поэтому идут после свежих источников: их старые
+    # адреса не должны занимать место свежих в пределах лимита.
     "https://raw.githubusercontent.com/RuslanStrogov/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
     "https://raw.githubusercontent.com/SeamniZ/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
     "https://raw.githubusercontent.com/artembsk/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
     # Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
     IGARECK + "BLACK_VLESS_RUS_mobile.txt",
-    # Подписка под белые списки, пересобирается каждый час: свежие адреса
-    # появляются быстрее, чем в статических сборниках.
-    "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
     # Большие белые сборники: в них есть другие адреса из сетей 82.202.*
     # (Lime: 82.202.179.107, Aetris: 82.202.181.16) и запас белых узлов.
     "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/vpn-lte/WHITELIST-ALL.txt",
@@ -126,14 +134,16 @@ PREFERRED_SNI = (
 )
 
 
-# С мобильной сети РФ raw.githubusercontent.com закрыт целиком, поэтому те же
-# файлы пробуем взять через зеркала: jsDelivr отдаёт содержимое репозитория
-# GitHub, gh-прокси — сам raw-адрес. Один из них обычно открыт, и тогда
-# кандидаты приходят без VPN и без туннеля.
+# С мобильной сети РФ raw.githubusercontent.com часто закрыт, поэтому те же
+# файлы берём через зеркала. Свежие зеркала — первыми: jsDelivr кеширует файл
+# ветки на часы (проверено 21.12.2026: отдавал список 18:23 вместо 20:42), а
+# конфиги белых списков меняют входные адреса каждый час. Поэтому jsDelivr
+# оставлен последним запасным вариантом.
 MIRRORS = (
-    "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{path}",
-    "https://ghfast.top/https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}",
     "https://gh-proxy.com/https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}",
+    "https://ghproxy.net/https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}",
+    "https://ghfast.top/https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}",
+    "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{path}",
 )
 RAW_PREFIX = "https://raw.githubusercontent.com/"
 
@@ -458,7 +468,10 @@ async def prefilter(
     # сразу сравнить с тем, что сейчас работает в VPN-клиенте, и понять,
     # режет ли сеть новые соединения или ошибка в проверке.
     if alive and len(alive) <= 12:
-        shown = ", ".join(f"{item['host']}:{item['port']}" for item in alive[:12])
+        shown = ", ".join(
+            f"{item['host']}:{item['port']} ({item_class_label(item)})"
+            for item in alive[:12]
+        )
         print(f"  проходят: {shown}")
     return alive
 
@@ -577,6 +590,22 @@ def alive_line(entry: dict[str, Any]) -> str:
     return f"{where} — {latency} мс" if isinstance(latency, int) else where
 
 
+def item_class_label(item: dict[str, Any]) -> str:
+    """Короткий класс конфига для лога: «ws+tls, www.example.com».
+
+    Секреты сюда не попадают: только транспорт, TLS и SNI. По этой строке в
+    логе телефона видно, какой именно класс адрес прошёл сеть, и можно
+    сравнить с тем, что реально работает в клиенте.
+    """
+    out = item.get("outbound") or {}
+    tls = out.get("tls") or {}
+    transport = (out.get("transport") or {}).get("type") or "tcp"
+    sec = "reality" if tls.get("reality") else "tls" if tls.get("enabled") else "none"
+    sni = str(tls.get("server_name") or "")
+    tail = f", {sni}" if sni else ""
+    return f"{transport}+{sec}{tail}"
+
+
 async def check_items(
     checker: Checker,
     items: list[dict[str, Any]],
@@ -691,32 +720,30 @@ def is_domain(host: str) -> bool:
 def whitelist_rank(item: dict[str, Any]) -> int:
     """Класс конфига для сети в режиме белых списков: меньше — раньше проверяем.
 
-    Замеры на SIM в режиме белых списков (август–сентябрь 2026, независимые
-    замеры Толмачёва и Хабра) показали: из 28 живых серверов через белый
-    список прошли 4, и все — VLESS + Reality с разрешённым российским SNI на
-    443 порту. WebSocket не прошёл ни разу (0 из 8), конфиги без TLS — тоже 0.
-    То есть решает не «маскировка под CDN», а настоящее TLS-рукопожатие с
-    разрешённым именем сайта на разрешённом адресе.
+    Замеры сентября 2026 (Толмачёв, 28 живых серверов на SIM) показали: через
+    белый список прошли 4, и все — VLESS + TLS/Reality на 443 с разрешённым
+    SNI; голый WebSocket без TLS и конфиги без TLS — 0. Замер декабря 2026
+    (Red Atlas, 35 модемов) уточнил: фильтр смотрит прежде всего на адрес
+    назначения, а не на SNI; рабочие входы у сервисов — на разрешённых
+    российских адресах, в том числе CDN, и там проходит обычный TLS на 443,
+    включая WebSocket+TLS. 21.12.2026 такой конфиг (WS+TLS на 443) был жив и
+    работал, а прошлый приоритет ставил его в самый хвост.
 
     Поэтому старшинство такое:
-    - TLS: Reality или обычный TLS раньше конфигов без TLS (без TLS не проходит);
-    - транспорт: tcp/raw и gRPC (он тоже держит TLS-рукопожатие) раньше ws/http;
+    - TLS: любой настоящий TLS раньше конфигов без TLS (без TLS не проходит);
     - порт: 443 раньше 80 и остальных (в белом списке открыт 443);
     - SNI: разрешённый российский раньше иностранного и пустого;
-    - Reality чуть раньше обычного TLS.
-
-    Исходная версия ставила на первое место домен + ws + TLS («CDN-класс»)
-    и топила Reality на IP. Из-за этого бюджет телефона уходил на WebSocket,
-    который в белых списках не проходит, а рабочие конфиги оставались в хвосте.
+    - транспорт и Reality — лишь небольшое предпочтение, а не класс:
+      tcp/raw/gRPC и ws с TLS на 443 проверяются почти наравне.
     """
     out = item["outbound"]
     tls = out.get("tls") or {}
     transport = (out.get("transport") or {}).get("type") or "tcp"
-    native = 0 if transport in ("tcp", "raw", "grpc") else 1
+    native_pen = 0 if transport in ("tcp", "raw", "grpc") else 10
     real_tls = 0 if tls.get("enabled") else 1
     port = 0 if item["port"] == 443 else 1 if item["port"] == 80 else 2
-    rank = real_tls * 100000 + native * 10000 + port * 1000 + sni_rank(item) * 100
-    return rank + (0 if tls.get("reality") else 1) * 10
+    rank = real_tls * 100000 + port * 1000 + sni_rank(item) * 100 + native_pen
+    return rank + (0 if tls.get("reality") else 5)
 
 
 def is_mobile(item: dict[str, Any]) -> bool:
@@ -1084,6 +1111,22 @@ async def fetch_site_candidates(
     return uris
 
 
+def best_source_uris(uris: list[str], limit: int) -> list[str]:
+    """Лучшие конфиги одного источника: сначала класс для белых списков,
+    потом порядок строк (свежие обычно сверху).
+
+    Раньше квота источника заполнялась первыми строками файла: у большого
+    сборника (26.txt — 4174 строки) всё «полезное» могло остаться за квотой.
+    """
+    items: list[dict[str, Any]] = []
+    for uri in uris:
+        item = parse_uri(uri)
+        if item and is_mobile(item):
+            items.append(item)
+    items.sort(key=candidate_key)
+    return [item["uri"] for item in items[:limit]]
+
+
 async def candidate_uris(
     session: aiohttp.ClientSession,
     name: str,
@@ -1109,7 +1152,9 @@ async def candidate_uris(
     if len(uris) < SITE_ENOUGH:
         bodies = await asyncio.gather(*(fetch_uris(session, source) for source in sources))
         gathered = [
-            uri for body in bodies for uri in body[:PER_SOURCE_CANDIDATES]
+            uri
+            for body in bodies
+            for uri in best_source_uris(body, PER_SOURCE_CANDIDATES)
         ]
         if gathered:
             seen: set[str] = set()
@@ -1146,7 +1191,7 @@ def select_candidates(
     рабочий конфиг того же хоста (другой порт/SNI) терялся, хотя он может
     проходить там, где первый режется.
     """
-    seen: set[str] = set()
+    seen: dict[str, int] = {}
     parsed: list[dict[str, Any]] = []
     for uri in uris:
         item = parse_uri(uri)
@@ -1155,9 +1200,16 @@ def select_candidates(
         host = str(item["host"]).lower()
         key = f"{host}:{item['port']}"
         # Голый хост в skip_hosts — совместимость со старым форматом пула.
-        if key in skip_hosts or host in skip_hosts or key in seen:
+        if key in skip_hosts or host in skip_hosts:
             continue
-        seen.add(key)
+        if key in seen:
+            # На один host:port оставляем лучший класс: свежий WS+TLS не
+            # должен проигрывать старому конфигу без TLS на том же адресе.
+            previous = parsed[seen[key]]
+            if candidate_key(item) < candidate_key(previous):
+                parsed[seen[key]] = item
+            continue
+        seen[key] = len(parsed)
         parsed.append(item)
 
     if not parsed:
@@ -2392,13 +2444,15 @@ async def _run_inner(args: argparse.Namespace) -> int:
             read_pool_cache()
             + [entry["parsed"]["uri"] for entry in white_alive + regular_alive]
         )
-        # Когда на фильтр есть потолок времени, проверяем сначала знакомые сети:
-        # иначе потолок обрежет конец списка как раз с рабочими адресами.
+        # Когда на фильтр есть потолок времени, проверяем сначала знакомые сети,
+        # а внутри них — порядок кандидатов (свежие источники первыми, лучший
+        # класс первым внутри источника). Сортировка по одному SNI-классу
+        # топила бы свежий CDN WS+TLS за тысячами старых Reality-адресов.
         scan = candidates
         filter_deadline = None
         if args.prefilter_budget > 0:
             filter_deadline = time.monotonic() + args.prefilter_budget
-            scan = sorted(candidates, key=lambda item: retry_key(item, known))
+            scan = sorted(candidates, key=lambda item: retry_key(item, known)[0])
         reachable = await prefilter(
             scan,
             args.prefilter_concurrency,
@@ -2427,6 +2481,19 @@ async def _run_inner(args: argparse.Namespace) -> int:
         if scan is not candidates:
             order = {id(item): index for index, item in enumerate(candidates)}
             reachable.sort(key=lambda item: order[id(item)])
+
+        # Сеть только что пропустила эти адреса — значит, их /24 разрешены
+        # оператором прямо сейчас. Их проверяем следующими в повторе и доборе,
+        # даже если раньше они не работали: так живой адрес находится сразу,
+        # а не после перебора всего списка.
+        if reachable:
+            fresh_known = known_subnets([item["uri"] for item in reachable])
+            if fresh_known:
+                known |= fresh_known
+                print(
+                    f"белые: сеть пропустила {len(fresh_known)} сетей /24 — "
+                    "их адреса проверяю следом"
+                )
 
         # Повтор отвергнутых малыми пачками: на мобильной сети пачка SYN
         # отказывает там, где одиночный адрес открывается (в пуле это уже
@@ -2459,6 +2526,7 @@ async def _run_inner(args: argparse.Namespace) -> int:
                     reachable = sorted(
                         reachable + again, key=lambda item: order[id(item)]
                     )
+                    known |= known_subnets([item["uri"] for item in again])
         reachable.sort(key=candidate_key)
 
         # Ступень 1 дешёвая, но на мобильной сети она ошибается: пачка SYN

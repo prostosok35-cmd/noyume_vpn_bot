@@ -243,11 +243,19 @@ const PORT443_SHARE = 0.75;
 // Порядок важен: сначала проверенные и SNI-совместимые, потом общие «белые» сборники.
 const IGARECK = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/";
 const WHITELIST_SOURCES = [
+  // Первыми — то, что пересобирается каждый час: igareck меняет входные
+  // адреса по расписанию, вчерашний список проверять бессмысленно.
+  IGARECK + "WHITE-CIDR-RU-all.txt",
+  IGARECK + "Vless-Reality-White-Lists-Rus-Mobile.txt",
   IGARECK + "WHITE-SNI-RU-all.txt",
   IGARECK + "WHITE-CIDR-RU-checked.txt",
-  IGARECK + "Vless-Reality-White-Lists-Rus-Mobile.txt",
+  // Отдельная подписка «RU CIDR» под ограниченный мобильный интернет
+  // (обновляется раз в 2 часа) и 500 конфигов, прошедших TCP.
+  "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+  "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
+  // Подписка под белые списки, пересобирается каждый час.
+  "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
   "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/main/whitelist.txt",
-  IGARECK + "WHITE-CIDR-RU-all.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_all.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/white_sni_ru.txt",
   "https://raw.githubusercontent.com/wlunlocker/vpn-configs/main/whitelist_cidr1_ru.txt",
@@ -262,9 +270,6 @@ const WHITELIST_SOURCES = [
   "https://raw.githubusercontent.com/artembsk/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
   // Не белый список, но мобильные конфиги: живыми их всё равно оставит проверка.
   IGARECK + "BLACK_VLESS_RUS_mobile.txt",
-  // Подписка под белые списки, пересобирается каждый час: свежие адреса
-  // появляются быстрее, чем в статических сборниках.
-  "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
   // Большие белые сборники: в них есть другие адреса из сетей 82.202.*
   // (Lime: 82.202.179.107, Aetris: 82.202.181.16) и запас белых узлов.
   "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/main/vpn-lte/WHITELIST-ALL.txt",
@@ -2176,6 +2181,8 @@ function endpointOf(uri) {
     try {
       const params = new URLSearchParams(queryText);
       security = (params.get("security") || "").toLowerCase();
+      // У trojan TLS включён всегда, даже если security в ссылке не указан.
+      if (!security && scheme === "trojan") security = "tls";
       sni = params.get("sni") || params.get("peer") || params.get("host") || "";
       pbk = params.get("pbk") || "";
       transport = (params.get("type") || "tcp").toLowerCase() || "tcp";
@@ -2219,23 +2226,23 @@ function hasRealTls(item) {
 
 /** Класс конфига для сети в режиме белых списков: меньше — лучше.
  *
- * Замеры на SIM в режиме белых списков (август–сентябрь 2026) показали:
- * проходят только конфиги с настоящим TLS-рукопожатием на 443 с разрешённым
- * российским SNI (VLESS + Reality или TLS), а WebSocket и конфиги без TLS
- * не проходили ни разу. Поэтому порядок: TLS раньше конфигов без TLS,
- * обычный TCP/raw/gRPC раньше ws, 443 раньше остальных портов, российский
- * SNI раньше иностранного, Reality чуть раньше обычного TLS.
+ * Сентябрь 2026 (Толмачёв, SIM): прошли только конфиги с настоящим TLS на
+ * 443 с разрешённым SNI, без TLS — 0. Декабрь 2026 (Red Atlas, 35 модемов):
+ * фильтр смотрит прежде всего на адрес назначения, а не на имя в SNI;
+ * рабочие входы — на разрешённых российских адресах, в том числе CDN, и там
+ * проходит обычный TLS на 443, включая WebSocket+TLS. 21.12.2026 рабочим был
+ * как раз WS+TLS на 443, который прошлая версия ставила в хвост.
  *
- * Раньше первым шёл «CDN-класс» (домен + ws + TLS), и телефон тратил бюджет
- * на WebSocket, который в белых списках не работает.
+ * Поэтому: TLS раньше без TLS, 443 раньше остальных портов, российский SNI
+ * раньше иностранного; транспорт и Reality — небольшое предпочтение.
  */
 function whitelistRank(item) {
   const t = String(item.transport || "tcp").toLowerCase();
-  const native = t === "tcp" || t === "none" || t === "raw" || t === "grpc" ? 0 : 1;
+  const nativePen = t === "tcp" || t === "none" || t === "raw" || t === "grpc" ? 0 : 10;
   const realTls = hasRealTls(item) ? 0 : 1;
   const port = item.port === 443 ? 0 : item.port === 80 ? 1 : 2;
-  const rank = realTls * 100000 + native * 10000 + port * 1000 + sniScore(item) * 100;
-  return rank + (item.reality ? 0 : 10);
+  const rank = realTls * 100000 + port * 1000 + sniScore(item) * 100 + nativePen;
+  return rank + (item.reality ? 0 : 5);
 }
 
 // Старое имя оставлено для совместимости с кодом, который его звал.
@@ -2309,15 +2316,17 @@ async function fetchOne(url, timeout = 12000) {
 }
 
 /**
- * Зеркало jsdelivr для raw-ссылки.
+ * Зеркала raw-ссылки, свежие первыми.
  *
  * raw.githubusercontent.com с общих адресов Cloudflare иногда отвечает 429,
- * и источник молча выпадал из списка. jsdelivr отдаёт тот же файл с другого
- * хоста и держит свою копию.
+ * и источник молча выпадал из списка. gh-прокси отдаёт файл без задержки, а
+ * jsDelivr кеширует ветку на часы (21.12.2026 отдавал список 18:23 вместо
+ * 20:42) — для белых списков, которые меняются каждый час, это критично.
+ * Поэтому jsDelivr оставлен последним запасным вариантом.
  */
-function mirrorUrl(url) {
+function mirrorUrls(url) {
   const m = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/.exec(url);
-  if (!m) return "";
+  if (!m) return [];
   let [, owner, repo, ref, path] = m;
   // Ссылки вида /refs/heads/main/... превращаем в ветку main.
   if (ref === "refs") {
@@ -2327,7 +2336,12 @@ function mirrorUrl(url) {
       path = parts.slice(2).join("/");
     }
   }
-  return `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${ref}/${path}`;
+  const raw = `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${path}`;
+  return [
+    `https://gh-proxy.com/${raw}`,
+    `https://ghproxy.net/${raw}`,
+    `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${ref}/${path}`,
+  ];
 }
 
 /**
@@ -2356,12 +2370,18 @@ async function fetchSourceLists(sources) {
   // Повтор только для пустых источников и не больше восьми за раз:
   // Cloudflare считает подзапросы на запрос, и запас нужен.
   const empty = sources
-    .filter((url) => !(byUrl.get(url) || []).length && mirrorUrl(url))
+    .filter((url) => !(byUrl.get(url) || []).length && mirrorUrls(url).length)
     .slice(0, 8);
   for (let i = 0; i < empty.length; i += SOURCE_BATCH) {
     const part = empty.slice(i, i + SOURCE_BATCH);
     const pairs = await Promise.all(
-      part.map(async (url) => [url, await fetchOne(url, 10000)])
+      part.map(async (url) => {
+        for (const mirror of mirrorUrls(url)) {
+          const list = await fetchOne(mirror, 10000);
+          if (list.length) return [url, list];
+        }
+        return [url, []];
+      })
     );
     for (const [url, list] of pairs) byUrl.set(url, list);
   }
@@ -2387,14 +2407,15 @@ const CANDIDATES_REGULAR_LIMIT = 2000;
 // У каждого источника своя квота, внутри квоты — сначала самые перспективные
 // для сети оператора.
 async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURCE) {
-  const seen = new Set();
-  const out = [];
-  const counts = [];
   const lists = await fetchSourceLists(sources);
+  const counts = [];
+  const chosen = [];
+  // Сначала внутри источника: квота отсекает хвост по классу, а не по
+  // случайным первым строкам файла. Потом общий дедуп по host:port — из
+  // двух источников остаётся конфиг лучшего класса.
   for (const list of lists) {
-    // У каждого источника своя квота: раньше общий лимит выбирался в порядке
-    // списка, и белые списки из его конца не доходили до телефона вообще.
     const fresh = [];
+    const localSeen = new Set();
     for (const uri of list) {
       const item = endpointOf(uri);
       if (!item || isPrivateHost(item.host)) continue;
@@ -2402,30 +2423,34 @@ async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURC
       // на него квоту источника.
       if (!SINGBOX_TRANSPORTS.has(String(item.transport || "tcp").toLowerCase())) continue;
       const key = (item.host + ":" + item.port).toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (localSeen.has(key)) continue;
+      localSeen.add(key);
       fresh.push({ uri: uri, item: item });
-      if (fresh.length >= perSource) break;
     }
-    // Внутри источника первыми идут самые перспективные для белых списков:
-    // TLS на 443 поверх TCP/raw/gRPC с SNI из белых списков РФ. Обрезка квоты
-    // тогда отсеивает хвост, а не случайные строки из начала.
     fresh.sort((a, b) => mobileScore(a.item) - mobileScore(b.item));
-    for (const entry of fresh) {
-      out.push(entry.uri);
-      if (out.length >= limit) break;
-    }
-    counts.push(fresh.length);
-    if (out.length >= limit) break;
+    const picked = fresh.slice(0, perSource);
+    for (const entry of picked) chosen.push(entry);
+    counts.push(picked.length);
+  }
+  // Общий дедуп идёт в порядке источников: свежий источник (igareck и др.)
+  // стоит первым, и его адрес не должен вытесняться таким же адресом из
+  // старого сборника. Внутри источника лучший класс уже впереди.
+  const byKey = new Map();
+  for (const entry of chosen) {
+    const key = (entry.item.host + ":" + entry.item.port).toLowerCase();
+    if (!byKey.has(key)) byKey.set(key, entry);
   }
   // counts — сколько строк дал каждый источник: по нему видно, жив ли он.
-  return { list: out, counts };
+  return {
+    list: Array.from(byKey.values()).slice(0, limit).map((entry) => entry.uri),
+    counts,
+  };
 }
 
 async function candidatePayload(ctx) {
   // Версия в ключе кеша: после деплоя новый список собирается сразу, а не
   // ждёт, пока истечёт десятиминутный кеш старой версии.
-  const key = new Request("https://noyume.internal/candidates?v=6");
+  const key = new Request("https://noyume.internal/candidates?v=7");
   const cache = typeof caches !== "undefined" ? caches.default : null;
   if (cache) {
     try {
@@ -2805,35 +2830,40 @@ async function readAlive(env) {
     if (phone) sources.push({ data: phone, phone: true });
     if (auto) sources.push({ data: auto, phone: false });
 
-    const add = (item, source) => {
-      const key = (item.host + ":" + item.port).toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      item.group = source.data.state === "unknown" ? "unknown" : source.phone ? "phone" : item.group;
-      item.checked_at = source.data.updated_at;
-      item.state = source.data.state;
-      (item.group === "unknown" ? unknown : working).push(item);
+    // Группы в подписке должны идти одним блоком: buildSubscription ставит
+    // разделитель при смене группы, и чередование white/regular давало
+    // лишние фиктивные серверы 127.0.0.1:1 на каждом стыке.
+    const groupOrder = (group) =>
+      group === "phone" ? 0 : group === "white" ? 1 : group === "regular" ? 2 : 3;
+
+    const addSource = (source) => {
+      const pending = [];
+      for (const item of source.data.items) {
+        if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
+        const key = (item.host + ":" + item.port).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        item.group =
+          source.data.state === "unknown" ? "unknown" : source.phone ? "phone" : item.group;
+        item.checked_at = source.data.updated_at;
+        item.state = source.data.state;
+        pending.push(item);
+      }
+      // Внутри группы класс для белых списков — первым; группы — по порядку.
+      pending.sort(
+        (a, b) => groupOrder(a.group) - groupOrder(b.group) || mobileScore(a) - mobileScore(b)
+      );
+      for (const item of pending) {
+        (item.group === "unknown" ? unknown : working).push(item);
+      }
     };
 
-    // Внутри пула лучший класс — первым: TLS на 443 с разрешённым SNI, потом
-    // WebSocket и конфиги без TLS. Так старый пул, собранный с прежним
-    // порядком, тоже встаёт правильно сразу, без ожидания перепроверки.
-    const ranked = (items) =>
-      [...items].sort((a, b) => mobileScore(a) - mobileScore(b));
     // Сначала живые/устаревшие: при совпадении host:port они важнее неизвестных.
     for (const source of sources) {
-      if (source.data.state === "unknown") continue;
-      for (const item of ranked(source.data.items)) {
-        if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
-        add(item, source);
-      }
+      if (source.data.state !== "unknown") addSource(source);
     }
     for (const source of sources) {
-      if (source.data.state !== "unknown") continue;
-      for (const item of ranked(source.data.items)) {
-        if (!source.phone && item.group === "regular" && isRussianItem(item)) continue;
-        add(item, source);
-      }
+      if (source.data.state === "unknown") addSource(source);
     }
 
     const items = working.concat(unknown);
@@ -2940,7 +2970,7 @@ async function servers(base, env) {
 
 async function serversFromSources(base) {
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  const key = new Request(base + "/__cache/servers-whitelist-v6");
+  const key = new Request(base + "/__cache/servers-whitelist-v7");
   if (cache) {
     try {
       const hit = await cache.match(key);

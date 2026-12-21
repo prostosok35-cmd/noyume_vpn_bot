@@ -12,6 +12,7 @@ from scripts.check_alive import (
     _log_reason,
     alive_line,
     auth_headers,
+    best_source_uris,
     candidate_key,
     check_items,
     exit_label,
@@ -20,6 +21,7 @@ from scripts.check_alive import (
     node_connected,
     pool_url,
     retry_key,
+    select_candidates,
 )
 
 
@@ -297,11 +299,10 @@ class TlsRetryTests(unittest.TestCase):
 class WhitelistOrderTests(unittest.TestCase):
     """Порядок проверки — по замерам белых списков 2026 года.
 
-    Проверка симкой в режиме белых списков (август–сентябрь 2026): прошли
-    только VLESS + Reality с разрешённым российским SNI на 443, WebSocket
-    не прошёл ни разу (0 из 8), конфиги без TLS — тоже 0. Значит, первыми
-    должны идти Reality/TLS поверх TCP на 443 с SNI из белого списка, а не
-    «CDN-класс» (домен + ws + TLS), как было раньше.
+    Сентябрь 2026: через белый список прошли только конфиги с настоящим TLS
+    на 443, без TLS — 0. Декабрь 2026: решает адрес назначения, поэтому
+    CDN WebSocket+TLS на 443 — такой же рабочий класс, а не мусор в хвосте
+    (21.12.2026 рабочим был именно он); без TLS и не-443 — позже.
     """
 
     def test_reality_ru_sni_before_cdn_ws(self):
@@ -360,6 +361,57 @@ class WhitelistOrderTests(unittest.TestCase):
             "?security=reality&type=grpc&sni=vk.com&pbk=k&sid=01#r"
         )
         self.assertLess(candidate_key(reality), candidate_key(plain_ws))
+
+    def test_cdn_ws_tls_443_before_other_port(self):
+        """Живой WS+TLS на 443 не должен стоять после Reality на 9881."""
+        ws = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"
+            "?security=tls&type=ws&sni=www.bluecanyongear.com&path=%2Fapi#ws"
+        )
+        grpc = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@176.108.243.97:9881"
+            "?security=reality&type=grpc&sni=dl.google.com&pbk=k&sid=01#grpc"
+        )
+        self.assertLess(candidate_key(ws), candidate_key(grpc))
+
+    def test_cdn_ws_tls_before_no_tls(self):
+        ws = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"
+            "?security=tls&type=ws&sni=www.bluecanyongear.com&path=%2Fapi#ws"
+        )
+        plain = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"
+            "?security=none&type=tcp#plain"
+        )
+        self.assertLess(candidate_key(ws), candidate_key(plain))
+
+
+class SourceSelectionTests(unittest.TestCase):
+    """Квота источника и дедуп не должны терять свежий рабочий класс."""
+
+    def test_best_source_uris_ranks_before_quota(self):
+        plain = (
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:443"
+            "?security=none&type=tcp#plain"
+        )
+        good = (
+            "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"
+            "?security=tls&type=ws&sni=www.bluecanyongear.com&path=%2Fapi#good"
+        )
+        self.assertEqual(best_source_uris([plain, good], 1), [good])
+
+    def test_select_candidates_keeps_better_class_for_same_endpoint(self):
+        plain = (
+            "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"
+            "?security=none&type=tcp#plain"
+        )
+        good = (
+            "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"
+            "?security=tls&type=ws&sni=www.bluecanyongear.com&path=%2Fapi#good"
+        )
+        chosen = select_candidates([plain, good], set())
+        self.assertEqual(len(chosen), 1)
+        self.assertEqual(chosen[0]["uri"], good)
 
 
 if __name__ == "__main__":
