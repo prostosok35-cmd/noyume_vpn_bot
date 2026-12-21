@@ -70,6 +70,12 @@ vpn.example.com {
 | `/qr` | QR-код подписки |
 | `/refresh` | внеплановая проверка (только для `ADMIN_IDS`) |
 
+После первого входа бот требует подписаться на канал [@noyume_vpn](https://t.me/noyume_vpn):
+пока подписки нет, ссылка и приложение не выдаются. Кнопка «Проверить подписку»
+проверяет членство через `getChatMember` (с повторами, если Telegram ещё не успел
+обновить статус). Бот **@noyume_vpn_bot должен быть администратором канала**, иначе
+Telegram не даёт смотреть участников и проверка не пройдёт.
+
 ## Подключение
 
 - **Happ**: добавить подписку → вставить `https://.../sub/<token>` → в настройках
@@ -193,9 +199,11 @@ id нельзя. Ключ создаётся один раз и хранится
 Оплату зачисляет webhook: `pre_checkout_query` подтверждается, а
 `successful_payment` добавляет слот (`telegram_payment_charge_id` защищает
 от двойного зачисления). Для этого webhook должен принимать не только
-`message`, но и `pre_checkout_query` — установка обновляется запросом
-`POST /tg/setup` с заголовком `Authorization: Bearer <ALIVE_TOKEN>` (секрет бота остаётся в воркере);
-`GET /tg/setup` показывает `getWebhookInfo`.
+`message`, но и `pre_checkout_query` и `callback_query` (кнопка «Проверить подписку») —
+установка обновляется запросом `POST /tg/setup` с заголовком
+`Authorization: Bearer <ALIVE_TOKEN>` (секрет бота остаётся в воркере);
+`GET /tg/setup` показывает `getWebhookInfo`. Воркер также сам добавляет
+`callback_query` в `allowed_updates` при первом апдейте после деплоя.
 
 Список серверов внутри подписки общий для всех — меняется только содержимое,
 а не ссылка. Старый общий ключ `SUB_TOKEN` принимается как запасной, чтобы
@@ -208,7 +216,10 @@ id нельзя. Ключ создаётся один раз и хранится
 
 Если VPS нет, того же бота принимает воркер: Telegram присылает апдейты
 на `POST /tg`, а воркер отвечает тем же ключом из D1, что и мини-приложение.
-`/start` и `/help` присылают личную ссылку и кнопку приложения.
+`/start` и `/help` присылают личную ссылку и кнопку приложения — после проверки
+подписки на канал @noyume_vpn. Для проверки добавьте бота @noyume_vpn_bot
+в администраторы канала; `chat_id` канала можно переопределить секретом
+`TG_CHANNEL_ID` (по умолчанию `@noyume_vpn`).
 
 Нужны два секрета сайта (Sites → Secrets):
 
@@ -221,7 +232,7 @@ id нельзя. Ключ создаётся один раз и хранится
 ```bash
 curl -s -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
   -d "url=https://<адрес>/tg" -d "secret_token=<TG_WEBHOOK_SECRET>" \
-  -d 'allowed_updates=["message","pre_checkout_query"]'
+  -d 'allowed_updates=["message","callback_query","pre_checkout_query"]'
 ```
 
 Проверить: `getWebhookInfo` (должно быть `pending_update_count: 0`) и `/start`

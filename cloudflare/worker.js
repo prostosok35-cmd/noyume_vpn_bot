@@ -28,6 +28,14 @@ const PROFILE_TITLE = "Noyume VPN";
 // Кнопка поддержки в карточке подписки (Happ/Incy): ссылка на Telegram
 // показывает иконку Telegram справа. Меняется здесь и в SUPPORT_URL (Python).
 const SUPPORT_URL = "https://t.me/noyume_vpn_bot";
+// Обязательная подписка на канал после первого входа в бота. Проверка идёт
+// через getChatMember, поэтому бот @noyume_vpn_bot должен быть администратором
+// канала (иначе Telegram не даёт смотреть участников). chat_id можно
+// переопределить секретом TG_CHANNEL_ID (например, числовым -100...).
+const CHANNEL_USERNAME = "noyume_vpn";
+const CHANNEL_URL = "https://t.me/" + CHANNEL_USERNAME;
+// callback_query обязателен: иначе кнопка «Проверить подписку» не доходит до бота.
+const TG_ALLOWED_UPDATES = ["message", "callback_query", "pre_checkout_query"];
 // --- Юридические документы -------------------------------------------------
 // Один текст на весь сервис: страницы /offer, /privacy, /consent, /refund,
 // ссылки в подвале приложения и сообщения бота. Реквизиты продавца — из
@@ -3117,11 +3125,193 @@ function startText(base, token) {
   );
 }
 
+function channelChatId(env) {
+  return String((env && env.TG_CHANNEL_ID) || "@" + CHANNEL_USERNAME).trim();
+}
+
+function isMemberStatus(member) {
+  const status = String((member && member.status) || "").toLowerCase();
+  if (status === "creator" || status === "administrator" || status === "member") return true;
+  if (status === "restricted") return Boolean(member && member.is_member);
+  return false;
+}
+
+/**
+ * Свежая проверка подписки на канал через Telegram.
+ * Если Telegram только что принял вступление, getChatMember может пару секунд
+ * отдавать «left» — поэтому при ответе «не подписан» делаем повторные попытки.
+ * ok=false — это ошибка связи или прав бота, а не «не подписан».
+ */
+async function checkChannelMembership(env, userId, retries) {
+  const attempts = Math.max(0, Number(retries) || 0) + 1;
+  let last = { ok: false, subscribed: false, error: "network" };
+  for (let i = 0; i < attempts; i++) {
+    if (i) await new Promise((resolve) => setTimeout(resolve, 700));
+    const res = await tgApi(env, "getChatMember", {
+      chat_id: channelChatId(env),
+      user_id: Number(userId),
+    });
+    if (!res) {
+      last = { ok: false, subscribed: false, error: "network" };
+      continue;
+    }
+    if (!res.ok) {
+      // Telegram не даёт смотреть участников, если бот не администратор канала.
+      return { ok: false, subscribed: false, error: String(res.description || "telegram error") };
+    }
+    if (isMemberStatus(res.result)) return { ok: true, subscribed: true };
+    last = { ok: true, subscribed: false, status: String((res.result && res.result.status) || "") };
+  }
+  return last;
+}
+
+// Один раз на изолят (и отметкой в D1) добавляем callback_query в список
+// обновлений webhook: иначе Telegram не присылает нажатия inline-кнопок.
+let tgUpdatesReady = false;
+async function ensureTelegramUpdates(env, base) {
+  if (tgUpdatesReady) return true;
+  try {
+    if (env && env.DB) await ensureSubs(env);
+    const want = TG_ALLOWED_UPDATES.join(",");
+    if ((await metaGet(env, "tg_allowed_updates")) === want) {
+      tgUpdatesReady = true;
+      return true;
+    }
+    const secret = (env && env.TG_WEBHOOK_SECRET) || "";
+    if (!secret) return false;
+    const res = await tgApi(env, "setWebhook", {
+      url: base + "/tg",
+      secret_token: secret,
+      allowed_updates: TG_ALLOWED_UPDATES,
+      drop_pending_updates: false,
+    });
+    if (res && res.ok) {
+      await metaSet(env, "tg_allowed_updates", want);
+      tgUpdatesReady = true;
+      return true;
+    }
+  } catch (e) {
+    /* повторим при следующем апдейте */
+  }
+  return false;
+}
+
+function channelGateText(checkFailed) {
+  const head = "<b>Noyume VPN</b>\n\n";
+  if (checkFailed) {
+    return (
+      head +
+      "Не удалось проверить подписку на канал. Нажмите «Проверить подписку» ещё раз через несколько секунд.\n\n" +
+      "Если вы уже подписаны, но проверка не проходит, напишите в поддержку: " + SUPPORT_URL
+    );
+  }
+  return (
+    head +
+    "🔒 Чтобы открыть доступ к подписке, подпишитесь на наш канал <a href=\"" + escapeHtml(CHANNEL_URL) + "\">@" + CHANNEL_USERNAME + "</a>.\n\n" +
+    "После подписки нажмите кнопку <b>«Проверить подписку»</b> — бот проверит её сразу."
+  );
+}
+
+function channelGateKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: "📢 Подписаться на канал", url: CHANNEL_URL }],
+      [{ text: "✅ Проверить подписку", callback_data: "chk:sub" }],
+    ],
+  };
+}
+
+async function sendChannelGate(env, chatId, checkFailed) {
+  await tgApi(env, "sendMessage", {
+    chat_id: chatId,
+    text: channelGateText(checkFailed),
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+    reply_markup: channelGateKeyboard(),
+  });
+}
+
+function startKeyboard(base) {
+  return {
+    inline_keyboard: [[{ text: "Открыть приложение", web_app: { url: base + "/" } }]],
+  };
+}
+
 async function handleTelegram(request, env, base, update) {
   const secret = (env && env.TG_WEBHOOK_SECRET) || "";
   if (!secret) return new Response("webhook disabled", { status: 404 });
   if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret) {
     return new Response("forbidden", { status: 403 });
+  }
+
+  // Перед ответом убеждаемся, что webhook присылает и нажатия кнопок.
+  await ensureTelegramUpdates(env, base);
+
+  // Нажатие inline-кнопки «Проверить подписку».
+  const cb = update && update.callback_query;
+  if (cb) {
+    const fromId = String((cb.from && cb.from.id) || "");
+    const data = String(cb.data || "");
+    if (!fromId || data !== "chk:sub") {
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: cb.id });
+      return new Response("ok");
+    }
+    const member = await checkChannelMembership(env, fromId, 2);
+    if (!member.subscribed) {
+      await tgApi(env, "answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: member.ok
+          ? "Подписка пока не найдена. Подпишитесь на канал и нажмите «Проверить» ещё раз."
+          : "Не удалось проверить подписку. Попробуйте ещё раз через несколько секунд.",
+        show_alert: true,
+      });
+      if (!member.ok && cb.message && cb.message.chat) {
+        await sendChannelGate(env, cb.message.chat.id, true);
+      }
+      return new Response("ok");
+    }
+    const token = await tokenForOwner(env, "tg:" + fromId);
+    if (!token) {
+      await tgApi(env, "answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: "Сервис временно недоступен, попробуйте через пару минут.",
+        show_alert: true,
+      });
+      return new Response("ok");
+    }
+    await tgApi(env, "answerCallbackQuery", { callback_query_id: cb.id, text: "Подписка подтверждена" });
+    const chatId = cb.message && cb.message.chat ? cb.message.chat.id : fromId;
+    const text = startText(base, token);
+    let edited = false;
+    if (cb.message && cb.message.message_id) {
+      const edit = await tgApi(env, "editMessageText", {
+        chat_id: chatId,
+        message_id: cb.message.message_id,
+        text: text,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        reply_markup: startKeyboard(base),
+      });
+      edited = Boolean(edit && edit.ok);
+    }
+    if (!edited) {
+      let sent = await tgApi(env, "sendMessage", {
+        chat_id: chatId,
+        text: text,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        reply_markup: startKeyboard(base),
+      });
+      if (!sent || !sent.ok) {
+        sent = await tgApi(env, "sendMessage", {
+          chat_id: chatId,
+          text: text,
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: [[{ text: "Открыть приложение", url: base + "/" }]] },
+        });
+      }
+    }
+    return new Response("ok");
   }
 
   // Telegram запрашивает подтверждение оплаты и ждёт ответ 10 секунд.
@@ -3184,6 +3374,15 @@ async function handleTelegram(request, env, base, update) {
   const chatId = msg.chat.id;
   const tgId = String(chatId);
   const command = String(msg.text).trim().split(/[\s@]/)[0].toLowerCase();
+
+  // Обязательная подписка на канал: без неё ссылку и приложение не выдаём.
+  // Повторные попытки сглаживают задержку Telegram после нажатия «Подписаться».
+  const member = await checkChannelMembership(env, tgId, 1);
+  if (!member.subscribed) {
+    await sendChannelGate(env, chatId, !member.ok);
+    return new Response("ok");
+  }
+
   const token = await tokenForOwner(env, "tg:" + tgId);
 
   if (!token) {
@@ -3335,9 +3534,13 @@ export default {
       const res = await tgApi(env, "setWebhook", {
         url: base + "/tg",
         secret_token: secret,
-        allowed_updates: ["message", "pre_checkout_query"],
+        allowed_updates: TG_ALLOWED_UPDATES,
         drop_pending_updates: false,
       });
+      if (res && res.ok) {
+        await metaSet(env, "tg_allowed_updates", TG_ALLOWED_UPDATES.join(","));
+        tgUpdatesReady = true;
+      }
       return json({ ok: Boolean(res && res.ok), telegram: res }, res && res.ok ? 200 : 502);
     }
 
@@ -3606,4 +3809,15 @@ export default {
 };
 
 // Для проверки из Node; на работу Worker не влияет.
-export { ageLabel, freshState, groupTitle, endpointOf, relabel, isRussianItem, readAlive };
+export {
+  ageLabel,
+  freshState,
+  groupTitle,
+  endpointOf,
+  relabel,
+  isRussianItem,
+  readAlive,
+  isMemberStatus,
+  channelGateText,
+  handleTelegram,
+};

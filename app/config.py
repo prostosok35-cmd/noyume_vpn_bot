@@ -69,6 +69,13 @@ class Settings:
         default_factory=lambda: os.getenv("SUPPORT_URL", "https://t.me/noyume_vpn_bot").strip()
     )
 
+    # Обязательная подписка на канал после первого входа в бота.
+    # Бот должен быть администратором канала, иначе get_chat_member не работает.
+    channel_id: str = field(default_factory=lambda: os.getenv("TG_CHANNEL_ID", "@noyume_vpn").strip())
+    channel_url: str = field(
+        default_factory=lambda: os.getenv("TG_CHANNEL_URL", "https://t.me/noyume_vpn").strip()
+    )
+
     # Открывать мини-приложение без Telegram (только для локального превью)
     webapp_demo: bool = field(default_factory=lambda: os.getenv("WEBAPP_DEMO", "0") in ("1", "true", "yes"))
 
