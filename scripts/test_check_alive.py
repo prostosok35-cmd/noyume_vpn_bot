@@ -374,6 +374,20 @@ class WhitelistOrderTests(unittest.TestCase):
         )
         self.assertLess(candidate_key(ws), candidate_key(grpc))
 
+    def test_ru_sni_8443_before_foreign_443(self):
+        """Российское имя важнее порта: 8443 с adfstat.yandex.ru раньше чужого 443."""
+        ru8443 = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@1.2.3.4:8443"
+            "?security=reality&type=tcp&sni=adfstat.yandex.ru&pbk=k&sid=01#ru"
+        )
+        foreign443 = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000000@5.6.7.8:443"
+            "?security=reality&type=tcp&sni=www.cloudflare.com&pbk=k&sid=01#abroad"
+        )
+        self.assertIsNotNone(ru8443)
+        self.assertIsNotNone(foreign443)
+        self.assertLess(candidate_key(ru8443), candidate_key(foreign443))
+
     def test_cdn_ws_tls_before_no_tls(self):
         ws = parse_uri(
             "vless://00000000-0000-4000-8000-000000000000@91.215.41.126:443"

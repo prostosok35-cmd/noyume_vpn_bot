@@ -1076,9 +1076,33 @@ function clientIdentity(request) {
   return { hwid, ua, network, key: clientHash(hwid ? "h:" + hwid : "u:" + ua + "|" + network) };
 }
 
+/** Ключ привязки по приложению без HWID: раньше включал сеть, теперь сеть не учитывается. */
+function uaClientKey(ua, network) {
+  return clientHash("u:" + String(ua || "") + "|" + String(network || ""));
+}
+
+/**
+ * Совпадает ли запрос с привязанным устройством.
+ *
+ * Смена сети (Wi-Fi ↔ мобильная сеть, другой адрес) больше не считается
+ * новым устройством: иначе обновление подписки получало 403, и Happ оставался
+ * со старым, уже мёртвым списком серверов.
+ * Правила:
+ * - если пришёл HWID, он должен совпасть с сохранённым HWID;
+ * - если ссылка была привязана без HWID (по UA), подходит то же приложение
+ *   (первое слово User-Agent) с любой сети, и запись переводится на HWID,
+ *   когда Happ его пришлёт;
+ * - запрос без HWID к HWID-привязке не пускаем.
+ */
+function sameClient(row, id) {
+  const appMatches = appFamily(row.ua) === appFamily(id.ua);
+  const storedByUa = row.client === uaClientKey(row.ua, row.network);
+  if (id.hwid) return row.client === clientHash("h:" + id.hwid) || (storedByUa && appMatches);
+  return storedByUa && appMatches;
+}
+
 /**
  * Привязывает ссылку к первому устройству, которое её открыло.
- * Без HWID от Happ смена сети внутри той же подсети не считается новым устройством.
  */
 async function bindClient(env, token, telegramId, request) {
   try {
@@ -1097,13 +1121,17 @@ async function bindClient(env, token, telegramId, request) {
         .run();
       return { ok: true };
     }
-    const sameDevice =
-      row.client === id.key ||
-      (!id.hwid && row.network === id.network && appFamily(row.ua) === appFamily(id.ua));
-    if (!sameDevice) return { ok: false };
-    if (now - (Number(row.last_seen) || 0) > LAST_SEEN_STEP_MS) {
-      await env.DB.prepare("UPDATE clients SET client = ?, ua = ?, last_seen = ? WHERE token = ?")
-        .bind(id.key, id.ua, now, token)
+    if (!sameClient(row, id)) return { ok: false };
+    const storedByUa = row.client === uaClientKey(row.ua, row.network);
+    const hwidUpgrade = Boolean(id.hwid) && storedByUa && row.client !== id.key;
+    if (hwidUpgrade || (storedByUa && !id.hwid && (row.client !== id.key || now - (Number(row.last_seen) || 0) > LAST_SEEN_STEP_MS))) {
+      // UA-привязку обновляем вместе с network: иначе её ключ перестанет узнаваться.
+      await env.DB.prepare("UPDATE clients SET client = ?, ua = ?, network = ?, last_seen = ? WHERE token = ?")
+        .bind(id.key, id.ua, id.network, now, token)
+        .run();
+    } else if (now - (Number(row.last_seen) || 0) > LAST_SEEN_STEP_MS) {
+      await env.DB.prepare("UPDATE clients SET last_seen = ? WHERE token = ?")
+        .bind(now, token)
         .run();
     }
     return { ok: true };
@@ -2242,15 +2270,20 @@ function hasRealTls(item) {
  * проходит обычный TLS на 443, включая WebSocket+TLS. 21.12.2026 рабочим был
  * как раз WS+TLS на 443, который прошлая версия ставила в хвост.
  *
- * Поэтому: TLS раньше без TLS, 443 раньше остальных портов, российский SNI
- * раньше иностранного; транспорт и Reality — небольшое предпочтение.
+ * Поэтому: TLS раньше без TLS, российский SNI раньше иностранного, 443
+ * раньше остальных портов; транспорт и Reality — небольшое предпочтение.
+ * 26.12.2026: российский SNI поднят выше порта — иначе российские конфиги на
+ * 8443 (adfstat.yandex.ru и т. п.) стояли после тысяч 443 с чужим именем.
  */
 function whitelistRank(item) {
   const t = String(item.transport || "tcp").toLowerCase();
   const nativePen = t === "tcp" || t === "none" || t === "raw" || t === "grpc" ? 0 : 10;
   const realTls = hasRealTls(item) ? 0 : 1;
   const port = item.port === 443 ? 0 : item.port === 80 ? 1 : 2;
-  const rank = realTls * 100000 + port * 1000 + sniScore(item) * 100 + nativePen;
+  // Российское имя — отдельный верхний класс, выше любого порта; остальные
+  // имена, как и раньше, сначала делятся по порту, потом по SNI.
+  const sni = sniScore(item);
+  const rank = realTls * 100000 + (sni === 0 ? 0 : 10000) + port * 1000 + sni * 100 + nativePen;
   return rank + (item.reality ? 0 : 5);
 }
 
@@ -2459,7 +2492,7 @@ async function gatherCandidates(sources, limit, perSource = CANDIDATES_PER_SOURC
 async function candidatePayload(ctx) {
   // Версия в ключе кеша: после деплоя новый список собирается сразу, а не
   // ждёт, пока истечёт десятиминутный кеш старой версии.
-  const key = new Request("https://noyume.internal/candidates?v=7");
+  const key = new Request("https://noyume.internal/candidates?v=8");
   const cache = typeof caches !== "undefined" ? caches.default : null;
   if (cache) {
     try {
@@ -3922,6 +3955,9 @@ export {
   endpointOf,
   relabel,
   isRussianItem,
+  sameClient,
+  uaClientKey,
+  whitelistRank,
   readAlive,
   isMemberStatus,
   channelGateText,
